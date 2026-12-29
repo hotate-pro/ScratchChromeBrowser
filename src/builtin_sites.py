@@ -464,6 +464,29 @@ def collect_required_chars() -> set[str]:
         "희히힘"
     ):
         chars.add(ch)
+    # Vietnamese accented Latin (Latin Extended Additional)
+    for cp in range(0x1EA0, 0x1EFA):
+        chars.add(chr(cp))
+    # Thai basic letters, vowels, and tone marks
+    for cp in range(0x0E01, 0x0E50):
+        chars.add(chr(cp))
+    # Additional high-frequency CJK / JIS Level-2 kanji
+    for ch in (
+        "鬱薔薇緻麺醬拉餃麺饅炒飯煎餅餡餅鍋貼麻辣火鍋豆腐皮蛋搾菜杏仁酥"
+        "櫻桃苺檸柚橙柿栗桃杏棗梨梅枇杷柘榴檸檬葡萄橄欖林檎西瓜南瓜胡瓜"
+        "茄子大根人参牛蒡蓮根生姜大蒜葱韮白菜菠菜芹菜茸椎茸舞茸松茸筍芋"
+        "鯵鰯鮎鰹鮭鯖鯛蛸鱈鱧鰻鮪鯨鰹節蟹海老蝦貝牡蠣蛤帆立鮑烏賊雲丹"
+        "狐狸狼熊豹虎獅子象犀河馬麒麟駱駝鹿猿猩々鼠兎栗鼠鼬狸狢蝙蝠鷹鷲"
+        "鳶烏雀燕鶴鷺鴨雁鳩鴉鷺鳳凰麒麟龍竜蛇蛙亀蜥蜴蜘蛛蝶蜂蛾蛍蝉蜻蛉"
+        "曖昧逡巡躊躇齟齬苛烈慷慨憤怒羨望嫉妬傲慢謙遜温和狡猾臆病勇敢繊細"
+        "瀟洒優雅絢爛華麗質素簡潔荘厳神秘幻想懐古郷愁哀愁憂鬱愉悦歓喜陶酔"
+        "瑕疵瑕瑾網羅悉皆俯瞰瞰覧乖離逡巡齟齬斡旋擁護糾弾弾劾罷免稟議捺印"
+        "宛先郵便小包宅配便領収書請求書見積書契約書捺印印鑑署名捺印稟議"
+        "繋繋がる捗る囁く呟く蹲る蹲踞佇む彷徨う睨む嘲る罵る労う犒う繕う"
+        "軋む歪む捻る捏ねる掬う濯ぐ漱ぐ紡ぐ綴る絆繋紐釘鋏鋸鑿鉋槌釜鍋"
+        "壺甕盃椀箸膳箪笥襖障子畳軒庇瓦棟梁柱桁垂木梯子欄干縁側床間"
+    ):
+        chars.add(ch)
     # Extra UI & all built-in site text
     for ch in EXTRA_UI_TEXT:
         if ch >= " ":

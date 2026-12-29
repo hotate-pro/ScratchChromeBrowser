@@ -296,11 +296,21 @@ def _sanitize_style_block(raw_css: str) -> str:
     return out[:360]
 
 
+def _visible_text_len(html_fragment: str) -> int:
+    """Measure visible text length after stripping script/style/svg blocks and HTML tags."""
+    s = re.sub(r"<(script|style|svg|noscript)\b[^>]*>.*?</\1>", " ", html_fragment or "", flags=re.S | re.I)
+    s = re.sub(r"<[^>]+>", " ", s)
+    s = html_mod.unescape(s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return len(s)
+
+
 def _extract_main_html(html_text: str) -> str:
     """For heavy modern sites (GitHub, Wikipedia, news), prioritize main article content over nav menus."""
-    # Extract <title> so it's never lost when slicing to <main>/<article>
+    # Extract <title> and key <meta> tags so metadata is never lost when slicing to <main>/<article>
     m_title = re.search(r"<title[^>]*>.*?</title>", html_text, flags=re.S | re.I)
     title_tag = m_title.group(0) if m_title else ""
+    meta_tags = "".join(re.findall(r"<meta\b[^>]+>", html_text, flags=re.I)[:40])
     # Extract first <form> containing a text/search input or textarea so site search stays usable
     search_form = ""
     for fm in re.finditer(r"<form\b[^>]*>.*?</form>", html_text, flags=re.S | re.I):
@@ -309,15 +319,15 @@ def _extract_main_html(html_text: str) -> str:
             if len(fhtml) <= 4500:
                 search_form = fhtml
                 break
-    # Pick best main content container
+    # Pick best main content container ONLY if it contains real visible text (>= 80 chars)
     for pat in (
         r"<article\b[^>]*>.*?</article>",
         r"<main\b[^>]*>.*?</main>",
         r'<div[^>]+id=["\'](?:mw-content-text|readme|main-content|content)["\'][^>]*>.*?</div>\s*(?:</div>|</main>|<!--)',
     ):
         m = re.search(pat, html_text, flags=re.S | re.I)
-        if m and len(m.group(0)) >= 200:
-            return f"<html><head>{title_tag}</head><body>{search_form}{m.group(0)}</body></html>"
+        if m and _visible_text_len(m.group(0)) >= 80:
+            return f"<html><head>{title_tag}{meta_tags}</head><body>{search_form}{m.group(0)}</body></html>"
     return html_text
 
 
@@ -343,6 +353,10 @@ class _CompactHTMLParser(html.parser.HTMLParser):
         self.image_fetcher = image_fetcher
         self.images_added = 0
         self.title = ""
+        self.meta_desc = ""
+        self.og_title = ""
+        self.og_desc = ""
+        self._alt_texts: list[str] = []
         self.body_bg = ""
         self._in_title = False
         self._in_style = False
@@ -516,7 +530,22 @@ class _CompactHTMLParser(html.parser.HTMLParser):
         elif t == "tr":
             self._flush_block()
             self._emit("<tr>")
-        elif t == "img":
+        if t == "meta":
+            mname = ad.get("name", "").strip().lower()
+            mprop = ad.get("property", "").strip().lower()
+            mcontent = re.sub(r"\s+", " ", ad.get("content", "")).strip()
+            if mcontent:
+                if mname == "description" and not self.meta_desc:
+                    self.meta_desc = mcontent[:240]
+                elif mprop == "og:title" and not self.og_title:
+                    self.og_title = mcontent[:80]
+                elif mprop == "og:description" and not self.og_desc:
+                    self.og_desc = mcontent[:240]
+            return
+        if t == "img":
+            alt = re.sub(r"\s+", " ", ad.get("alt", "")).strip()
+            if alt and len(self._alt_texts) < 12 and alt not in self._alt_texts:
+                self._alt_texts.append(alt[:80])
             src = ad.get("src", "").strip()
             if src and self.image_fetcher and len(getattr(self, "_img_queue", [])) < self.max_images and not src.startswith("data:"):
                 w_attr = re.sub(r"\D", "", ad.get("width", ""))
@@ -647,18 +676,34 @@ class _CompactHTMLParser(html.parser.HTMLParser):
         queue = getattr(self, "_img_queue", None)
         if not queue or not self.image_fetcher:
             return html_str
+        n_imgs = len(queue)
+        if n_imgs <= 2:
+            mw, mh = 16, 12
+        elif n_imgs <= 6:
+            mw, mh = 12, 10
+        elif n_imgs <= 14:
+            mw, mh = 10, 8
+        else:
+            mw, mh = 8, 6
+
+        def _call_fetcher(url_item: str) -> tuple[str, int, int] | None:
+            try:
+                return self.image_fetcher(url_item, mw, mh)  # type: ignore[misc]
+            except TypeError:
+                return self.image_fetcher(url_item)
+
         results: dict[str, str] = {}
         if len(queue) == 1:
             tok, u = queue[0]
-            fetched = self.image_fetcher(u)
+            fetched = _call_fetcher(u)
             if fetched is not None:
                 uri, dw, dh = fetched
                 results[tok] = f'<img src="{uri}" width="{dw}" height="{dh}">'
             else:
                 results[tok] = ""
         else:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(queue))) as ipool:
-                futs = {ipool.submit(self.image_fetcher, u): tok for tok, u in queue}
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(queue))) as ipool:
+                futs = {ipool.submit(_call_fetcher, u): tok for tok, u in queue}
                 for fut in concurrent.futures.as_completed(futs):
                     tok = futs[fut]
                     try:
@@ -676,10 +721,19 @@ class _CompactHTMLParser(html.parser.HTMLParser):
 
     def build(self) -> tuple[str, str]:
         self._flush_block()
-        title = (self.title or self.base_url).strip()[:32]
+        title = (self.title or self.og_title or self.base_url).strip()[:32]
         body = self._resolve_images("".join(self._out))
         if not body:
-            body = "<p>表示できるテキストがありませんでした。</p>"
+            parts: list[str] = []
+            heading = (self.og_title or self.title).strip()
+            desc = (self.meta_desc or self.og_desc).strip()
+            if heading:
+                parts.append(f"<h2>{html_mod.escape(heading)}</h2>")
+            if desc:
+                parts.append(f"<p>{html_mod.escape(desc)}</p>")
+            if self._alt_texts:
+                parts.append("<p>" + " / ".join(html_mod.escape(a) for a in self._alt_texts[:8]) + "</p>")
+            body = "".join(parts) if parts else "<p>表示できるテキストがありませんでした。</p>"
         scripts_html = "".join(f"<script>{sc}</script>" for sc in self._inline_scripts)
         css_extra = ""
         if self.body_bg and "var(" not in self.body_bg.lower():
@@ -743,14 +797,15 @@ class CompactHTMLFetcher:
     def __init__(self, cache_ttl: float = 30.0, max_cache: int = 32) -> None:
         self._cache_ttl = cache_ttl
         self._max_cache = max_cache
-        self._cache: dict[tuple[str, int], tuple[float, tuple[str, str, str]]] = {}
+        self._cache: dict[tuple[str, int], tuple[float, tuple[str, str, str, str]]] = {}
         self._cache_lock = threading.Lock()
 
-    def fetch_compact_html(self, query_or_url: str, max_chars: int = 4800) -> tuple[str, str, str]:
-        """Returns `(resolved_url, title, compact_html)` with 30s in-memory cache."""
+    def fetch_compact_html_with_raw(self, query_or_url: str, max_chars: int = 12000) -> tuple[str, str, str, str]:
+        """Returns `(resolved_url, title, compact_html, raw_html)` with 30s in-memory cache."""
         raw = (query_or_url or "").strip()
         if not raw:
-            return "chrome://newtab", "新しいタブ", "<html><head><title>新しいタブ</title></head><body><h1>新しいタブ</h1></body></html>"
+            empty_h = "<html><head><title>新しいタブ</title></head><body><h1>新しいタブ</h1></body></html>"
+            return "chrome://newtab", "新しいタブ", empty_h, empty_h
         cache_key = (raw, max_chars)
         now = time.monotonic()
         with self._cache_lock:
@@ -766,7 +821,12 @@ class CompactHTMLFetcher:
                     self._cache.pop(oldest, None)
         return res
 
-    def _fetch_uncached(self, raw: str, max_chars: int = 4800) -> tuple[str, str, str]:
+    def fetch_compact_html(self, query_or_url: str, max_chars: int = 12000) -> tuple[str, str, str]:
+        """Returns `(resolved_url, title, compact_html)` with 30s in-memory cache."""
+        final_url, title, compact_html, _ = self.fetch_compact_html_with_raw(query_or_url, max_chars=max_chars)
+        return final_url, title, compact_html
+
+    def _fetch_uncached(self, raw: str, max_chars: int = 12000) -> tuple[str, str, str, str]:
 
         is_url = raw.startswith(("http://", "https://")) or ("." in raw and " " not in raw)
         try:
@@ -803,7 +863,7 @@ class CompactHTMLFetcher:
                     '<a href="chrome://newtab">ホームへ戻る</a>'
                     '</body></html>'
                 )
-                return final_g, "Google", g_html
+                return final_g, "Google", g_html, g_html
 
         if not is_url:
             search_url = f"https://html.duckduckgo.com/html/?q={urllib.parse.quote(raw)}"
@@ -832,14 +892,15 @@ class CompactHTMLFetcher:
                     f"{''.join(cards)}"
                     f"<a href=\"chrome://newtab\">ホームへ戻る</a></body></html>"
                 )
-                return f"search://{urllib.parse.quote(raw)}", f"検索: {raw[:18]}", out_html[:max_chars]
+                out_s = out_html[:max_chars]
+                return f"search://{urllib.parse.quote(raw)}", f"検索: {raw[:18]}", out_s, out_s
             except Exception as exc:
                 err_html = (
                     f"<html><head><title>検索エラー</title></head>"
                     f"<body><h1>検索エラー</h1><p>{html_mod.escape(str(exc)[:120])}</p>"
                     f"<a href=\"chrome://newtab\">新しいタブへ戻る</a></body></html>"
                 )
-                return search_url, "検索エラー", err_html
+                return search_url, "検索エラー", err_html, ""
 
         url = raw if raw.startswith(("http://", "https://")) else "https://" + raw
         try:
@@ -900,17 +961,27 @@ class CompactHTMLFetcher:
                     '<a href="chrome://newtab">ホームへ戻る</a>'
                     '</body></html>'
                 )
-                return final_url, "Google", g_html
+                return final_url, "Google", g_html, html_text
 
             # Smart main-content extraction for heavy modern sites (GitHub, Wikipedia, news, blogs)
             parse_source = html_text
             if not re.search(r'<frame[^>]+src=', html_text, flags=re.I):
                 parse_source = _extract_main_html(html_text)
 
-            img_cb = lambda iurl: _fetch_image_data_px(iurl, ctx, self.USER_AGENT, max_w=16, max_h=12)
-            parser = _CompactHTMLParser(final_url, max_chars=max_chars, max_images=4, image_fetcher=img_cb)
+            max_images = int(os.environ.get("MAX_IMAGES", "24"))
+            img_cb = lambda iurl, mw=16, mh=12: _fetch_image_data_px(iurl, ctx, self.USER_AGENT, max_w=mw, max_h=mh)
+            parser = _CompactHTMLParser(final_url, max_chars=max_chars, max_images=max_images, image_fetcher=img_cb)
             parser.feed(parse_source)
             title, compact = parser.build()
+
+            # Retry on full raw HTML (including <noscript> text) if extracted visible text is nearly empty
+            if _visible_text_len(compact.replace("ホームへ戻る", "")) < 40 and parse_source != html_text:
+                raw_fallback = re.sub(r"</?noscript\b[^>]*>", " ", html_text, flags=re.I)
+                parser_fb = _CompactHTMLParser(final_url, max_chars=max_chars, max_images=max_images, image_fetcher=img_cb)
+                parser_fb.feed(raw_fallback)
+                fb_title, fb_compact = parser_fb.build()
+                if _visible_text_len(fb_compact.replace("ホームへ戻る", "")) > _visible_text_len(compact.replace("ホームへ戻る", "")):
+                    title, compact, parser = fb_title, fb_compact, parser_fb
 
             # Support classic <frameset> / <frame src="..."> pages with real 2-column Flex layout!
             frame_srcs = re.findall(r'<frame[^>]+src=["\']?([^"\'\s>]+)["\']?', html_text, flags=re.I)
@@ -970,7 +1041,7 @@ class CompactHTMLFetcher:
                         _, compact = fp.build()
                     except Exception:
                         pass
-            return final_url, title, compact
+            return final_url, title, compact, html_text
         except Exception as exc:
             err_html = (
                 f"<html><head><title>取得エラー</title></head>"
@@ -978,7 +1049,7 @@ class CompactHTMLFetcher:
                 f"<p>{html_mod.escape(str(exc)[:120])}</p>"
                 f"<a href=\"chrome://newtab\">新しいタブへ戻る</a></body></html>"
             )
-            return url, "取得エラー", err_html
+            return url, "取得エラー", err_html, ""
 
     def fetch_raw_text(self, url: str, max_chars: int = 900) -> tuple[int, str]:
         """Proxy an external JS fetch(url) request and return compact `(status, body_text)`."""
@@ -1099,18 +1170,21 @@ def is_complex_spa_url(url: str) -> bool:
 
 
 def is_js_spa_shell(raw_html: str, compact_html: str) -> bool:
-    """Detect JS-only SPA shells (empty root/app mount, YouTube app, 'enable JavaScript' walls)."""
+    """Detect JS-only SPA shells (empty root/app mount, YouTube app, module scripts, 'enable JavaScript' walls)."""
     low_raw = (raw_html or "").lower()
     if "<script" not in low_raw:
         return False
     markers = (
         "<ytd-app", 'id="root"', "id='root'", 'id="app"', "id='app'",
-        'id="__next"', 'id="__nuxt"', "enable javascript", "javascriptを有効",
+        'id="__next"', 'id="__nuxt"', 'type="module"', "type='module'",
+        "enable javascript", "javascriptを有効",
         "javascript is required", "need to enable javascript",
     )
     has_marker = any(m in low_raw for m in markers)
     plain = re.sub(r"<[^>]+>", " ", compact_html or "")
     plain = re.sub(r"\s+", " ", plain).replace("ホームへ戻る", "").strip()
+    if "表示できるテキストがありませんでした" in (compact_html or ""):
+        return True
     if has_marker and len(plain) < 220:
         return True
     if len(plain) < 60 and len(raw_html or "") > 4000:
@@ -1140,7 +1214,7 @@ class ScratchAttachBridge:
         render_mode: str = "auto",
         raster_step: int = 2,
         ack_timeout: float = 0.45,
-        max_dom_chars: int = 4800,
+        max_dom_chars: int = 12000,
         v8_idle_seconds: float = 120.0,
     ) -> None:
         self.pool = pool
@@ -1312,20 +1386,39 @@ class ScratchAttachBridge:
         self._v8_last_used = time.monotonic()
         return self.push_current_view(mode_override="dl")
 
+    def _missing_utf8_ratio(self, compact_html: str) -> float:
+        """Return fraction of visible non-whitespace chars missing from native `self.char_idx`."""
+        plain = re.sub(r"<(script|style)\b[^>]*>.*?</\1>", " ", compact_html or "", flags=re.S | re.I)
+        plain = re.sub(r"<[^>]+>", "", plain)
+        plain = html_mod.unescape(plain)
+        vis = [ch for ch in plain if not ch.isspace()]
+        if len(vis) < 12:
+            return 0.0
+        missing = sum(1 for ch in vis if self.char_idx.get(ch, 0) == 0)
+        return missing / len(vis)
+
     def push_auto_url(self, query_or_url: str) -> dict[str, Any]:
-        """Auto-Hybrid router: Scratch-First DOM for normal sites, lazy V8 Chromium for YouTube/SPAs."""
+        """Auto-Hybrid router: Scratch-First DOM for normal sites, lazy V8 Chromium for YouTube/SPAs/rare UTF-8."""
         raw = (query_or_url or "").strip()
+        if raw.lower().startswith(("v8:", "cr:")):
+            target = raw.split(":", 1)[1].strip()
+            v8_res = self._push_v8_nav(target)
+            if v8_res is not None:
+                return v8_res
+            raw = target
+
         if self.render_mode == "auto" and is_complex_spa_url(raw):
             v8_res = self._push_v8_nav(raw)
             if v8_res is not None:
                 return v8_res
 
-        # Try lightweight Scratch-First DOM fetch first
-        final_url, title, compact_html = self.fetcher.fetch_compact_html(raw, max_chars=self.max_dom_chars)
-        if self.render_mode == "auto" and is_js_spa_shell(compact_html, compact_html):
-            v8_res = self._push_v8_nav(final_url)
-            if v8_res is not None:
-                return v8_res
+        # Try lightweight Scratch-First DOM fetch first (retaining actual raw_html for SPA detection!)
+        final_url, title, compact_html, raw_html = self.fetcher.fetch_compact_html_with_raw(raw, max_chars=self.max_dom_chars)
+        if self.render_mode == "auto":
+            if is_js_spa_shell(raw_html, compact_html) or self._missing_utf8_ratio(compact_html) > 0.20:
+                v8_res = self._push_v8_nav(final_url)
+                if v8_res is not None:
+                    return v8_res
 
         self._active_v8 = False
         kind, env = self.build_dom_envelope(final_url, title, compact_html)
@@ -1387,7 +1480,7 @@ def main() -> int:
         default=os.environ.get("RENDER_MODE", "auto"),
         help="auto=Scratch-First + lazy V8 for YouTube/SPAs (default), dom=always Scratch-First, dl/fb=always Chromium",
     )
-    ap.add_argument("--max-dom-chars", type=int, default=int(os.environ.get("MAX_DOM_CHARS", "6400")))
+    ap.add_argument("--max-dom-chars", type=int, default=int(os.environ.get("MAX_DOM_CHARS", "12000")))
     ap.add_argument("--raster-step", type=int, default=2, help="Pixel step for --render-mode fb (2..4)")
     ap.add_argument("--var-delay", type=float, default=None, help="Delay seconds between cloud var sets")
     ap.add_argument("--http-port", type=int, default=8765, help="Internal local HTTP port (dl/fb mode only)")

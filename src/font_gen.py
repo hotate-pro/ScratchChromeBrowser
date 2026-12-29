@@ -285,14 +285,24 @@ def load_multilang_fonts(size: int) -> dict[str, ImageFont.FreeTypeFont | ImageF
         r"C:\Windows\Fonts\arial.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     ], size) or jp
-    return {"jp": jp, "kr": kr, "zh": zh, "intl": intl}
+    thai = _load_first_font([
+        r"C:\Windows\Fonts\leelawdb.ttf",
+        r"C:\Windows\Fonts\LeelawUI.ttf",
+        r"C:\Windows\Fonts\tahomabd.ttf",
+        r"C:\Windows\Fonts\tahoma.ttf",
+        "/usr/share/fonts/truetype/tlwg/Garuda-Bold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansThai-Bold.ttf",
+    ], size) or intl
+    return {"jp": jp, "kr": kr, "zh": zh, "intl": intl, "thai": thai}
 
 
 def _pick_font_for_char(ch: str, fonts: dict[str, ImageFont.FreeTypeFont | ImageFont.ImageFont], default_font: ImageFont.FreeTypeFont | ImageFont.ImageFont):
     cp = ord(ch)
     if 0xAC00 <= cp <= 0xD7AF:
         return fonts.get("kr", default_font)
-    if (0x00A1 <= cp <= 0x024F) or (0x0370 <= cp <= 0x052F) or (0x0600 <= cp <= 0x06FF):
+    if 0x0E00 <= cp <= 0x0E7F:
+        return fonts.get("thai", default_font)
+    if (0x00A1 <= cp <= 0x024F) or (0x0370 <= cp <= 0x052F) or (0x0600 <= cp <= 0x06FF) or (0x1EA0 <= cp <= 0x1EF9):
         return fonts.get("intl", default_font)
     if 0x4E00 <= cp <= 0x9FFF:
         # Prefer JP font for JIS chars, fallback to ZH for Simplified Chinese-only chars

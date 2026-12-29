@@ -901,6 +901,22 @@ class TabSession:
             time.sleep(0.1)
         if settle > 0:
             time.sleep(settle)
+        # Extra SPA hydration poll: if rendered body text is still nearly empty,
+        # wait up to 1.8s (every 0.2s) for React/Vue/Next.js client rendering.
+        spa_deadline = time.monotonic() + 1.8
+        while time.monotonic() < spa_deadline:
+            try:
+                r = self.ws.send(
+                    "Runtime.evaluate",
+                    {"expression": "(document.body && document.body.innerText ? document.body.innerText.trim().length : 0)", "returnByValue": True},
+                    timeout=2.0,
+                )
+                txt_len = int(r.get("result", {}).get("value", 0) or 0)
+                if txt_len >= 40:
+                    break
+            except Exception:
+                break
+            time.sleep(0.2)
 
     def set_html(self, html_text: str, display_url: str = "") -> None:
         self.prompt_state = ""
@@ -1491,7 +1507,7 @@ class ChromiumPool:
             // Raster patch targets: img, svg, canvas, conic/radial gradient icons
             const elBgImg = cs.backgroundImage || "";
             if (tag === "img" || tag === "svg" || tag === "canvas" || elBgImg.includes("conic-gradient") || elBgImg.includes("radial-gradient")) {{
-              if (patches.length < 14 && w >= 6 && h >= 6) {{
+              if (patches.length < 48 && w >= 6 && h >= 6) {{
                 patches.push({{x, y, w, h, tag}});
                 skipPatch.add(el);
               }}
@@ -1544,7 +1560,7 @@ class ChromiumPool:
             const [x, y, w, h] = cr;
             const sz = Math.max(8, Math.min(18, Math.round((parseFloat(cs.fontSize) || 16) * S * 1.15)));
             const rows = Math.max(1, Math.min(4, Math.round(h / Math.max(8, sz * 1.15))));
-            texts.push({{x, y, w:Math.max(w+6, 12), sz, rows, c:cs.color || "#202124", t:raw.slice(0, 64)}});
+            texts.push({{x, y, w:Math.max(w+6, 12), h:Math.max(h+4, 12), sz, rows, c:cs.color || "#202124", t:raw.slice(0, 64)}});
             if (texts.length >= 90) break;
           }}
           return JSON.stringify({{
@@ -1561,7 +1577,7 @@ class ChromiumPool:
     def build_burst_payload(
         self,
         mode: str = "dl",
-        max_digits: int = 12000,
+        max_digits: int = 28000,
         raster_step: int = 2,
     ) -> tuple[int, str, dict[str, Any]]:
         """
@@ -1668,20 +1684,23 @@ class ChromiumPool:
         # 3. Cropped raster patches (SVG, Canvas2D, WebGL, IMG, conic-gradient)
         patch_ops: list[str] = []
         used_patch_digits = 0
-        patch_budget = max(800, max_digits - len(meta_d) - 4200)
-        for p in dl.get("patches", []):
-            px, py, pw, ph = clamp3(p["x"], VP_W - 1), clamp3(p["y"], h - 1), clamp3(p["w"], VP_W), clamp3(p["h"], h)
+        patch_budget = max(1200, min(24000, max_digits - len(meta_d) - 4200))
+
+        def _encode_patch_rect(px: int, py: int, pw: int, ph: int, steps: tuple[int, ...] = (3, 4, 5), max_colors: int = 12) -> str | None:
+            px = max(0, min(VP_W - 1, px))
+            py = max(0, min(h - 1, py))
             pw = min(pw, VP_W - px)
             ph = min(ph, h - py)
             if pw < 4 or ph < 4:
-                continue
+                return None
             crop = img.crop((px, py, px + pw, py + ph))
             encoded_patch = None
-            for step in (3, 4, 5):
+            last_step = steps[-1]
+            for step in steps:
                 sw = max(1, (pw + step - 1) // step)
                 sh = max(1, (ph + step - 1) // step)
                 small = crop.resize((sw, sh), Image.Resampling.LANCZOS)
-                q = small.quantize(colors=12, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE)
+                q = small.quantize(colors=max_colors, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE)
                 qpal = q.getpalette() or [255, 255, 255]
                 qpx = q.load()
                 runs: list[str] = []
@@ -1700,9 +1719,14 @@ class ChromiumPool:
                         rx += run
                 if len(runs) <= 9999:
                     cand = f"5{px:03d}{py:03d}{pw:03d}{ph:03d}{step:01d}{len(runs):04d}" + "".join(runs)
-                    if used_patch_digits + len(cand) <= patch_budget or step == 5:
+                    if used_patch_digits + len(cand) <= patch_budget or step == last_step:
                         encoded_patch = cand
                         break
+            return encoded_patch
+
+        for p in dl.get("patches", []):
+            px, py, pw, ph = clamp3(p["x"], VP_W - 1), clamp3(p["y"], h - 1), clamp3(p["w"], VP_W), clamp3(p["h"], h)
+            encoded_patch = _encode_patch_rect(px, py, pw, ph, steps=(3, 4, 5), max_colors=12)
             if encoded_patch and used_patch_digits + len(encoded_patch) <= patch_budget:
                 patch_ops.append(encoded_patch)
                 used_patch_digits += len(encoded_patch)
@@ -1710,6 +1734,9 @@ class ChromiumPool:
         ops.extend(patch_ops)
 
         # 4. Crisp native Japanese/ASCII text runs at Blink positions
+        # Any text run containing a UTF-8 char outside `self.char_idx` (e.g. emoji, rare CJK, unsupported scripts)
+        # is rasterized as a cropped RLE patch (`op 5`) instead of emitting `?`.
+        text_fallback_patches = 0
         for t in dl.get("texts", []):
             txt = str(t.get("t", "")).strip()
             if not txt:
@@ -1718,6 +1745,15 @@ class ChromiumPool:
             w = clamp3(max(12, t.get("w", 120)), VP_W)
             sz = max(8, min(20, int(t.get("sz", 10))))
             rows = max(1, min(6, int(t.get("rows", 1))))
+            th = clamp3(max(12, t.get("h", int(sz * rows * 1.25) + 4)), h)
+            has_missing_utf8 = any((ch != "\n" and self.char_idx.get(ch, 0) == 0) for ch in txt)
+            if has_missing_utf8:
+                cand_patch = _encode_patch_rect(x, y, w, th, steps=(1, 2, 3), max_colors=16)
+                if cand_patch and used_patch_digits + len(cand_patch) <= patch_budget:
+                    ops.append(cand_patch)
+                    used_patch_digits += len(cand_patch)
+                    text_fallback_patches += 1
+                    continue
             c1 = css_idx(t.get("c", "#202124"), 0x202124)
             # Encode CHAR_MAP indices
             idxs: list[str] = []
@@ -1731,6 +1767,21 @@ class ChromiumPool:
                     idxs.append(f"{ci:04d}")
             ops.append(f"4{x:03d}{y:03d}{w:03d}{sz:02d}{rows:02d}{c1:03d}{len(idxs):03d}" + "".join(idxs))
 
+        # Auto-fallback to compact full-viewport RLE (mode="fb", step=3, CLD_KIND=1)
+        # when DL extracted very little content (e.g. Canvas/Shadow-DOM/WebGL SPA).
+        if len(dl.get("texts", [])) < 4 and (len(patch_ops) + text_fallback_patches) < 4:
+            pal_d_fb, frame_d_fb, pal_ints_fb, _ = encode_rle_frame(
+                img, target_w=VP_W, target_h=h, max_colors=96, step=3
+            )
+            env_fb = f"{len(pal_d_fb):05d}{pal_d_fb}{len(meta_d):05d}{meta_d}{frame_d_fb}"
+            return 1, env_fb, {
+                "kind": "fb_auto_fallback",
+                "step": 3,
+                "colors": len(pal_ints_fb),
+                "digits": len(env_fb),
+                "bursts": (len(env_fb) + 1239) // 1240,
+            }
+
         dl_d = "1" + "".join(ops) + "0"
         pal_d = f"1{len(pal_ints):03d}" + "".join(f"{c:08d}" for c in pal_ints)
         env = f"{len(pal_d):05d}{pal_d}{len(meta_d):05d}{meta_d}{dl_d}"
@@ -1739,7 +1790,8 @@ class ChromiumPool:
             "colors": len(pal_ints),
             "boxes": len(dl.get("boxes", [])),
             "texts": len(dl.get("texts", [])),
-            "patches": len(patch_ops),
+            "patches": len(patch_ops) + text_fallback_patches,
+            "utf8_patches": text_fallback_patches,
             "digits": len(env),
             "bursts": (len(env) + 1239) // 1240,
         }
