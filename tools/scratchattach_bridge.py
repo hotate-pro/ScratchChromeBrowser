@@ -98,13 +98,23 @@ class ScratchAttachCloudAdapter:
     and enforces strict 256-digit pure-numeric validation on every `set_var`.
     """
 
-    def __init__(self, cloud: Any, var_delay: float = 0.0) -> None:
+    def __init__(
+        self,
+        cloud: Any,
+        var_delay: float = 0.0,
+        project_id: str = "",
+        is_official_scratch: bool = False,
+    ) -> None:
         self.cloud = cloud
         self.var_delay = var_delay
+        self.project_id = str(project_id).strip()
+        self.is_official_scratch = is_official_scratch
         self._callback: Callable[[str, str], None] | None = None
         self._events = None
         self._lock = threading.Lock()
         self._last_sent: dict[str, str] = {}
+        self._stop_logs = threading.Event()
+        self._logs_thread: threading.Thread | None = None
 
     def set_var(self, name: str, value: Any) -> None:
         clean = normalize_var_name(name)
@@ -112,7 +122,12 @@ class ScratchAttachCloudAdapter:
         with self._lock:
             if clean not in ("SEQ", "ACK", "PING") and self._last_sent.get(clean) == sval:
                 return
-            self.cloud.set_var(clean, sval)
+            try:
+                self.cloud.set_var(clean, sval)
+            except Exception as exc:
+                print(f"[scratchattach] Write WS error on {clean} ({exc}); reconnecting once...", flush=True)
+                self.cloud.reconnect()
+                self.cloud.set_var(clean, sval)
             self._last_sent[clean] = sval
             if self.var_delay > 0:
                 time.sleep(self.var_delay)
@@ -129,15 +144,59 @@ class ScratchAttachCloudAdapter:
                 clean_map[clean] = sval
             if not clean_map:
                 return 0
-            if hasattr(self.cloud, "set_vars"):
-                self.cloud.set_vars(clean_map, intelligent_waits=True)
-            else:
-                for k, v in clean_map.items():
-                    self.cloud.set_var(k, v)
+            try:
+                if hasattr(self.cloud, "set_vars"):
+                    self.cloud.set_vars(clean_map, intelligent_waits=True)
+                else:
+                    for k, v in clean_map.items():
+                        self.cloud.set_var(k, v)
+            except Exception as exc:
+                print(f"[scratchattach] Batch write WS error ({exc}); reconnecting once...", flush=True)
+                self.cloud.reconnect()
+                if hasattr(self.cloud, "set_vars"):
+                    self.cloud.set_vars(clean_map, intelligent_waits=True)
+                else:
+                    for k, v in clean_map.items():
+                        self.cloud.set_var(k, v)
             self._last_sent.update(clean_map)
             if self.var_delay > 0:
                 time.sleep(self.var_delay)
             return len(clean_map)
+
+    def _poll_scratch_logs_loop(self) -> None:
+        """Backup 0.75s HTTP `/logs` listener for Official scratch.mit.edu so dropped WS packets are never missed."""
+        try:
+            import certifi
+            ctx = ssl.create_default_context(cafile=certifi.where())
+        except Exception:
+            ctx = ssl.create_default_context()
+        url = f"https://clouddata.scratch.mit.edu/logs?projectid={self.project_id}&limit=15&offset=0"
+        last_ts = 0
+        initialized = False
+        while not self._stop_logs.is_set():
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 ScratchChrome/2.0"})
+                with urllib.request.urlopen(req, timeout=6, context=ctx) as resp:
+                    entries = json.loads(resp.read(120_000).decode("utf-8", errors="replace"))
+                if isinstance(entries, list) and entries:
+                    if not initialized:
+                        last_ts = max(int(e.get("timestamp", 0) or 0) for e in entries)
+                        initialized = True
+                    else:
+                        new_items = [e for e in entries if int(e.get("timestamp", 0) or 0) > last_ts]
+                        new_items.sort(key=lambda e: int(e.get("timestamp", 0) or 0))
+                        for e in new_items:
+                            ts_val = int(e.get("timestamp", 0) or 0)
+                            if ts_val > last_ts:
+                                last_ts = ts_val
+                            var_name = normalize_var_name(e.get("name", ""))
+                            if var_name in ("REQ", "REQ_SEQ", "ACK") and self._callback:
+                                self._callback(var_name, str(e.get("value", "")))
+                elif not initialized:
+                    initialized = True
+            except Exception:
+                pass
+            self._stop_logs.wait(timeout=0.75)
 
     def on_set(self, callback: Callable[[str, str], None]) -> None:
         self._callback = callback
@@ -153,11 +212,18 @@ class ScratchAttachCloudAdapter:
 
         @events.event
         def on_ready() -> None:
-            print("[scratchattach] Cloud event listener ready.")
+            print("[scratchattach] Cloud event listener ready.", flush=True)
 
         events.start(thread=True, ignore_exceptions=True)
 
+        if self.is_official_scratch and self.project_id and self._logs_thread is None:
+            self._stop_logs.clear()
+            self._logs_thread = threading.Thread(target=self._poll_scratch_logs_loop, daemon=True)
+            self._logs_thread.start()
+            print(f"[scratchattach] HTTP /logs backup listener active (project_id={self.project_id}, 0.75s).", flush=True)
+
     def close(self) -> None:
+        self._stop_logs.set()
         if self._events is not None:
             try:
                 self._events.stop()
@@ -185,8 +251,8 @@ def connect_scratchattach_cloud(
     if platform == "turbowarp":
         cloud = sa.get_tw_cloud(pid, purpose="ScratchChrome Live Chromium Bridge")
         delay = 0.0 if var_delay is None else var_delay
-        print(f"[scratchattach] Connected to TurboWarp public cloud (project_id={pid}, fast-batch=on)")
-        return ScratchAttachCloudAdapter(cloud, var_delay=delay)
+        print(f"[scratchattach] Connected to TurboWarp public cloud (project_id={pid}, fast-batch=on)", flush=True)
+        return ScratchAttachCloudAdapter(cloud, var_delay=delay, project_id=pid, is_official_scratch=False)
 
     if platform == "scratch":
         session_id = os.environ.get("SCRATCH_SESSION_ID", "").strip()
@@ -211,8 +277,8 @@ def connect_scratchattach_cloud(
 
         cloud = session.connect_cloud(pid)
         delay = 0.10 if var_delay is None else var_delay
-        print(f"[scratchattach] Connected to Official scratch.mit.edu cloud (project_id={pid}, batch-cooldown={delay}s)")
-        return ScratchAttachCloudAdapter(cloud, var_delay=delay)
+        print(f"[scratchattach] Connected to Official scratch.mit.edu cloud (project_id={pid}, batch-cooldown={delay}s)", flush=True)
+        return ScratchAttachCloudAdapter(cloud, var_delay=delay, project_id=pid, is_official_scratch=True)
 
     raise ValueError(f"Unknown platform: {platform!r}")
 
@@ -1286,6 +1352,7 @@ class ScratchAttachBridge:
         self._ack_event = threading.Event()
         self._cmd_lock = threading.Lock()
         self._send_lock = threading.Lock()
+        self._rx_lock = threading.Lock()
         self._pool_lock = threading.Lock()
         self._active_v8 = render_mode in ("dl", "fb")
         self._v8_last_used = 0.0
@@ -1297,7 +1364,7 @@ class ScratchAttachBridge:
 
     def _cloud_heartbeat_loop(self) -> None:
         """Keep `☁ PING = 2` alive on scratch.mit.edu / TurboWarp and auto-reconnect dropped sockets."""
-        while not self._stop_event.wait(timeout=25.0):
+        while not self._stop_event.wait(timeout=180.0):
             try:
                 if self._send_lock.acquire(blocking=False):
                     try:
@@ -1305,7 +1372,7 @@ class ScratchAttachBridge:
                     finally:
                         self._send_lock.release()
             except Exception as exc:
-                print(f"[scratchattach] Heartbeat failed ({exc}); attempting reconnect...")
+                print(f"[scratchattach] Heartbeat failed ({exc}); attempting reconnect...", flush=True)
                 if self.reconnect_fn is not None:
                     try:
                         try:
@@ -1316,9 +1383,9 @@ class ScratchAttachBridge:
                         new_tr.on_set(self._handle_var_update)
                         new_tr.set_var("PING", "2")
                         self.transport = new_tr
-                        print("[scratchattach] Reconnected cloud adapter successfully.")
+                        print("[scratchattach] Reconnected cloud adapter successfully.", flush=True)
                     except Exception as r_exc:
-                        print(f"[scratchattach] Reconnect failed: {r_exc}")
+                        print(f"[scratchattach] Reconnect failed: {r_exc}", flush=True)
 
     def _ensure_v8_pool(self) -> ChromiumPool | None:
         with self._pool_lock:
@@ -1366,20 +1433,25 @@ class ScratchAttachBridge:
     def _handle_var_update(self, name: str, value: str) -> None:
         clean = normalize_var_name(name)
         sval = str(value).strip()
-        if clean == "ACK":
-            try:
-                self._ack_val = int(float(sval))
-                self._ack_event.set()
-            except ValueError:
-                pass
-        elif clean == "REQ":
-            self.reasm.push_req(sval)
-        elif clean == "REQ_SEQ":
-            cmd, needs_ack, seq_int = self.reasm.push_req_seq(sval)
-            if needs_ack and seq_int > 0:
-                self.transport.set_var("ACK", str(seq_int))
-            if cmd:
-                threading.Thread(target=self._run_cmd_and_push, args=(cmd,), daemon=True).start()
+        with self._rx_lock:
+            if clean == "ACK":
+                try:
+                    self._ack_val = int(float(sval))
+                    self._ack_event.set()
+                except ValueError:
+                    pass
+            elif clean == "REQ":
+                self.reasm.push_req(sval)
+            elif clean == "REQ_SEQ":
+                cmd, needs_ack, seq_int = self.reasm.push_req_seq(sval)
+                if needs_ack and seq_int > 0:
+                    try:
+                        self.transport.set_var("ACK", str(seq_int))
+                    except Exception as exc:
+                        print(f"[scratchattach] ACK send error ({exc})", flush=True)
+                if cmd:
+                    print(f"[scratchattach] RX complete ({clean}={sval}): {cmd[:80]}", flush=True)
+                    threading.Thread(target=self._run_cmd_and_push, args=(cmd,), daemon=True).start()
 
     def _send_envelope(self, kind: int, env_digits: str, label: str = "") -> dict[str, Any]:
         chunks = [env_digits[i : i + BURST_PAYLOAD_DIGITS] for i in range(0, len(env_digits), BURST_PAYLOAD_DIGITS)]
@@ -1563,6 +1635,10 @@ class ScratchAttachBridge:
 
 
 def main() -> int:
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+    except Exception:
+        pass
     load_dotenv(ROOT / ".env")
     ap = argparse.ArgumentParser(description="ScratchChrome scratchattach Bridge (Scratch-First DOM + Optional Chromium)")
     ap.add_argument("--platform", choices=("turbowarp", "scratch"), default=os.environ.get("SCRATCH_PLATFORM", "turbowarp"))
@@ -1625,18 +1701,46 @@ def main() -> int:
         max_dom_chars=args.max_dom_chars,
         reconnect_fn=lambda: connect_scratchattach_cloud(args.platform, args.project_id, var_delay=args.var_delay),
     )
+    tw_adapter = None
+    tw_bridge = None
     try:
         bridge.start(push_initial=(args.render_mode in ("dl", "fb")))
+        if args.platform == "scratch" and os.environ.get("DISABLE_TW_MIRROR", "").strip() != "1":
+            try:
+                tw_adapter = connect_scratchattach_cloud("turbowarp", args.project_id, var_delay=0.0)
+                tw_bridge = ScratchAttachBridge(
+                    pool,
+                    tw_adapter,
+                    render_mode=args.render_mode,
+                    raster_step=args.raster_step,
+                    ack_timeout=0.25,
+                    max_dom_chars=args.max_dom_chars,
+                    reconnect_fn=lambda: connect_scratchattach_cloud("turbowarp", args.project_id, var_delay=0.0),
+                )
+                tw_bridge.fetcher = bridge.fetcher
+                tw_bridge.start(push_initial=(args.render_mode in ("dl", "fb")))
+                print(
+                    f"[scratchattach] Dual-Cloud active: Official scratch.mit.edu + TurboWarp "
+                    f"(https://turbowarp.org/{args.project_id}) both listening!",
+                    flush=True,
+                )
+            except Exception as tw_exc:
+                print(f"[scratchattach] TurboWarp mirror skipped ({tw_exc})", flush=True)
         if args.platform == "turbowarp":
-            print(f"[OPEN] TurboWarp: https://turbowarp.org/{args.project_id}")
+            print(f"[OPEN] TurboWarp: https://turbowarp.org/{args.project_id}", flush=True)
         else:
-            print(f"[OPEN] Scratch  : https://scratch.mit.edu/projects/{args.project_id}/")
-        print("[INFO] Ctrl+C で終了します。")
+            print(f"[OPEN] Scratch  : https://scratch.mit.edu/projects/{args.project_id}/", flush=True)
+            print(f"[OPEN] TurboWarp: https://turbowarp.org/{args.project_id} (ログイン不要・高速起動)", flush=True)
+        print("[INFO] Ctrl+C で終了します。", flush=True)
         while True:
             time.sleep(0.5)
     except KeyboardInterrupt:
-        print("\nShutting down scratchattach bridge.")
+        print("\nShutting down scratchattach bridge.", flush=True)
     finally:
+        if tw_bridge is not None:
+            tw_bridge.close()
+        if tw_adapter is not None:
+            tw_adapter.close()
         bridge.close()
         adapter.close()
         if httpd is not None:
