@@ -1,0 +1,823 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MHTML / HTTPS → ScratchChrome 変換機 (V2)</title>
+<style>
+  :root {
+    --bg: #f1f5fb;
+    --card: #ffffff;
+    --ink: #1f2430;
+    --sub: #5b6475;
+    --line: #d8e0ed;
+    --brand: #1a73e8;
+    --brand-hover: #1557b0;
+    --ok: #137333;
+    --ok-bg: #e6f4ea;
+    --warn: #b06000;
+    --warn-bg: #fef7e0;
+    --drop: #f8fbff;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "BIZ UDGothic", monospace;
+    --sans: "BIZ UDPGothic", "Yu Gothic UI", "Meiryo", system-ui, sans-serif;
+    --shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font-family: var(--sans); line-height: 1.55; }
+  header { background: #fff; border-bottom: 1px solid var(--line); padding: 14px 20px; position: sticky; top: 0; z-index: 10; }
+  .header-inner { max-width: 1020px; margin: 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 18px; }
+  .logo { width: 30px; height: 30px; border-radius: 50%; background: conic-gradient(#ea4335 0 120deg, #fbbc04 120deg 240deg, #34a853 240deg 360deg); display: grid; place-items: center; }
+  .logo::after { content: ""; width: 12px; height: 12px; border-radius: 50%; background: #1a73e8; border: 2.5px solid #fff; }
+  .badge { font-size: 11px; color: var(--brand); background: #e8f0fe; padding: 3px 8px; border-radius: 999px; font-weight: 600; }
+  main { max-width: 1020px; margin: 20px auto 48px; padding: 0 16px; display: grid; gap: 16px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 18px; box-shadow: var(--shadow); }
+  .url-bar { display: flex; gap: 8px; flex-wrap: wrap; }
+  .url-bar input { flex: 1; min-width: 240px; padding: 9px 12px; border: 1px solid var(--line); border-radius: 9px; font-size: 13px; font-family: var(--mono); }
+  .dropzone { border: 2px dashed #9ab6ea; background: var(--drop); border-radius: 12px; padding: 26px 18px; text-align: center; cursor: pointer; transition: border-color 0.15s, background 0.15s; }
+  .dropzone:hover, .dropzone.dragover { border-color: var(--brand); background: #eaf2ff; }
+  .dropzone h2 { margin: 6px 0 4px; font-size: 17px; }
+  .dropzone p { margin: 0; color: var(--sub); font-size: 13px; }
+  .btn-row { display: flex; gap: 10px; justify-content: center; flex-wrap: wrap; margin-top: 14px; }
+  button { border: 1px solid var(--line); background: #fff; color: var(--ink); font-family: var(--sans); font-size: 13px; font-weight: 600; padding: 8px 14px; border-radius: 8px; cursor: pointer; }
+  button:hover:not(:disabled) { background: #f3f6fc; border-color: #b7c6e0; }
+  button.primary { background: var(--brand); border-color: var(--brand); color: #fff; }
+  button.primary:hover:not(:disabled) { background: var(--brand-hover); border-color: var(--brand-hover); }
+  .sr-only-file { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+  .options { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line); }
+  .opt label { display: block; font-size: 12px; color: var(--sub); margin-bottom: 4px; font-weight: 600; }
+  .opt input[type="number"] { width: 100%; padding: 6px 8px; border: 1px solid var(--line); border-radius: 7px; font-size: 13px; font-family: var(--mono); }
+  .opt-check { display: flex; align-items: center; gap: 8px; padding-top: 18px; font-size: 13px; font-weight: 600; }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 12px; }
+  .stat { background: #f6f8fc; border: 1px solid var(--line); border-radius: 9px; padding: 8px 10px; }
+  .stat .k { font-size: 11px; color: var(--sub); }
+  .stat .v { font-size: 13px; font-weight: 700; word-break: break-all; }
+  .status { font-size: 13px; padding: 8px 12px; border-radius: 8px; margin-top: 12px; display: none; }
+  .status.ok { display: block; background: var(--ok-bg); color: var(--ok); border: 1px solid #b7e1c4; }
+  .status.warn { display: block; background: var(--warn-bg); color: var(--warn); border: 1px solid #f7d99a; }
+  textarea { width: 100%; min-height: 200px; resize: vertical; font-family: var(--mono); font-size: 12px; padding: 10px; border: 1px solid var(--line); border-radius: 9px; background: #fafcff; color: #1c2330; }
+  .preview-grid { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 10px; }
+  .preview-item { border: 1px solid var(--line); border-radius: 8px; padding: 6px; background: #fff; text-align: center; font-size: 11px; color: var(--sub); }
+  .preview-item canvas { display: block; image-rendering: pixelated; border: 1px solid #e5eaf3; margin-bottom: 4px; }
+  code { font-family: var(--mono); background: #eef2f8; padding: 1px 5px; border-radius: 4px; font-size: 12px; }
+  ol.guide { margin: 6px 0 0; padding-left: 20px; font-size: 13px; }
+  ol.guide li { margin-bottom: 4px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="header-inner">
+    <div class="brand">
+      <div class="logo" aria-hidden="true"></div>
+      <span>MHTML / HTTPS → ScratchChrome 変換機</span>
+      <span class="badge">MHTML_V2 PapaParse完全安全</span>
+    </div>
+    <span style="font-size:12px;color:var(--sub);">企業HPレイアウト維持・スクリプト完全遮断・画像変換対応</span>
+  </div>
+</header>
+
+<main>
+  <section class="card" id="liveBanner" style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;background:#eef5ff;border-color:#b6d4fe;">
+    <div>
+      <div id="engineStatus" style="font-size:13px;font-weight:700;color:#0b57d0;">⚪ Python Chromium フルエンジン未接続（start_https_bridge.bat を起動するとライブブラウザ＋完全描画が有効になります）</div>
+      <div style="font-size:11px;color:var(--sub);">接続時は実 Chrome/Edge（Blink + V8）により、HTML5 / CSS3 / SVG / Canvas2D / WebGL / ES2025+ が全命令動作します。</div>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+      <a id="btnTurboWarp" href="/play" target="_blank" rel="noopener" style="text-decoration:none;background:#137333;color:#fff;padding:8px 14px;border-radius:8px;font-size:12px;font-weight:700;">🚀 ライブブラウザを開く (/play)</a>
+      <span style="display:inline-flex;align-items:center;background:#e8f0fe;color:#174ea6;padding:8px 12px;border-radius:8px;font-size:12px;font-weight:700;">☁ scratchattach 対応: <code>start_scratchattach.bat</code></span>
+    </div>
+  </section>
+
+  <section class="card">
+    <div style="font-size:13px;font-weight:700;margin-bottom:6px;">🌐 本物の HTTPS サイトを取得して変換（<code>start_https_bridge.bat</code> 起動時）</div>
+    <div class="url-bar">
+      <input type="url" id="urlInput" placeholder="https://example.com">
+      <select id="exportMode" style="padding:8px 10px;border:1px solid var(--line);border-radius:9px;font-size:13px;font-family:var(--sans);">
+        <option value="fb1" selected>🎯 完全描画モード (MHTML_FB1 / 実レイアウト100%)</option>
+        <option value="v2">🧩 軽量DOMモード (MHTML_V2)</option>
+      </select>
+      <button type="button" class="primary" id="btnFetch">URLを取得して変換</button>
+    </div>
+  </section>
+
+  <section class="card">
+    <div style="font-size:13px;font-weight:700;margin-bottom:6px;">📋 統合型HTMLコードをそのままコピペして変換（オフラインOK・単一ファイルHTML対応）</div>
+    <textarea id="pasteHtmlBox" style="min-height:110px;margin-bottom:8px;" placeholder="<!DOCTYPE html>&#10;<html><head><style>...</style></head><body>...<script>...</script></body></html>"></textarea>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+      <button type="button" class="primary" id="btnConvertPaste">貼り付けたHTMLを描画用テキストに変換</button>
+      <span style="font-size:11px;color:var(--sub);">※ サーバー起動中なら <code>MHTML_FB1</code>、未起動でも <code>MHTML_V2</code> 形式でそのまま変換できます。</span>
+    </div>
+  </section>
+
+  <section class="card">
+    <div id="dropzone" class="dropzone" role="button" tabindex="0">
+      <div style="font-size:28px;">📄</div>
+      <h2>.mhtml / .mht / .html ファイルをここにドロップ</h2>
+      <p>Windows のファイル選択ダイアログでも .mhtml が正しく表示されます</p>
+      <div class="btn-row">
+        <button type="button" class="primary" id="btnPick">ファイルを選択</button>
+        <button type="button" id="btnCorpSample">企業HPサンプルで試す</button>
+      </div>
+      <input type="file" id="fileInput" class="sr-only-file" accept=".mhtml,.mht,.html,.htm">
+    </div>
+
+    <div class="options">
+      <div class="opt">
+        <label for="optW">画像最大幅 (px)</label>
+        <input type="number" id="optW" value="32" min="4" max="64">
+      </div>
+      <div class="opt">
+        <label for="optH">画像最大高さ (px)</label>
+        <input type="number" id="optH" value="20" min="4" max="48">
+      </div>
+      <div class="opt">
+        <label for="optMaxImg">最大画像数</label>
+        <input type="number" id="optMaxImg" value="8" min="0" max="20">
+      </div>
+      <div class="opt">
+        <label for="optChunk">1行チャンク長</label>
+        <input type="number" id="optChunk" value="800" min="100" max="4000">
+      </div>
+      <div class="opt-check">
+        <input type="checkbox" id="optBakeLayout" checked>
+        <label for="optBakeLayout">実レイアウトを自動解析</label>
+      </div>
+    </div>
+
+    <div id="status" class="status" role="status"></div>
+  </section>
+
+  <section class="card" id="resultCard" style="display:none;">
+    <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:10px;">
+      <h3 style="margin:0;font-size:16px;">変換結果（MHTML_V2・CSV区切り文字ゼロで確実インポート）</h3>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button type="button" id="btnCopy">コピー</button>
+        <button type="button" class="primary" id="btnDownload">.txt をダウンロード</button>
+      </div>
+    </div>
+
+    <div class="stats">
+      <div class="stat"><div class="k">タイトル</div><div class="v" id="stTitle">-</div></div>
+      <div class="stat"><div class="k">URL</div><div class="v" id="stUrl">-</div></div>
+      <div class="stat"><div class="k">変換画像数</div><div class="v" id="stImgs">0</div></div>
+      <div class="stat"><div class="k">行数 / サイズ</div><div class="v" id="stSize">0</div></div>
+    </div>
+
+    <textarea id="output" readonly></textarea>
+
+    <div id="previewWrap" style="display:none;margin-top:12px;">
+      <div style="font-size:12px;font-weight:700;color:var(--sub);">変換された画像プレビュー（<code>data:image/px</code>）</div>
+      <div id="previewGrid" class="preview-grid"></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h3 style="margin:0 0 6px;font-size:15px;">ScratchChrome での読み込み手順</h3>
+    <ol class="guide">
+      <li><code>.mhtml</code> / <code>.mht</code> / <code>.html</code> をドロップするか、<code>start_https_bridge.bat</code> 起動後に URL を入力して変換します。</li>
+      <li><strong>「.txt をダウンロード」</strong> を押します（<code>MHTML_V2</code> 形式でカンマ・セミコロン・引用符が完全エスケープされます）。</li>
+      <li>Scratch 3.0 / TurboWarp で <code>dist/ScratchChrome.sb3</code> を開き、ブックマークバーの <strong>MHTML</strong> → <strong>「リストを表示」</strong> を押します。</li>
+      <li><code>MHTML_IMPORT</code> を <strong>右クリック → インポート</strong> し、<code>*_scratch.txt</code> を選択して <strong>「リストから描画」</strong>（または <code>m</code> キー）を押します。</li>
+    </ol>
+  </section>
+</main>
+
+<script>
+(() => {
+  "use strict";
+
+  const SUPPORTED_CSS_PROPS = new Set([
+    "color", "background", "background-color", "border", "border-left",
+    "border-bottom", "border-radius", "box-shadow", "padding", "margin",
+    "font-size", "display", "grid-template-columns", "gap", "text-align",
+  ]);
+  const KEEP_TAGS = new Set([
+    "h1", "h2", "h3", "h4", "h5", "h6",
+    "p", "div", "section", "article", "header", "footer", "main", "nav", "aside",
+    "figure", "figcaption", "address", "blockquote", "pre",
+    "a", "button", "img", "canvas", "progress", "meter", "video", "audio",
+    "table", "caption", "thead", "tbody", "tfoot", "tr", "th", "td",
+    "ul", "ol", "li", "dl", "dt", "dd",
+    "form", "fieldset", "legend", "label", "input", "textarea", "select", "option", "output",
+    "details", "summary", "dialog",
+    "b", "strong", "i", "em", "u", "ins", "s", "del", "mark", "code", "kbd", "samp",
+    "small", "sub", "sup", "q", "cite", "time", "abbr", "span", "br", "hr",
+  ]);
+  const VOID_TAGS = new Set(["br", "hr", "img", "input", "meta", "link", "source"]);
+  const DROP_SUBTREE = new Set(["script", "noscript", "svg", "iframe", "object", "embed", "template", "head", "title", "style"]);
+
+  const $ = (id) => document.getElementById(id);
+  let lastOutput = "";
+  let lastFilename = "page_scratch.txt";
+  let lastSource = null;
+
+  function mhtmlEscape(s) {
+    return String(s)
+      .replace(/\r|\n|\t/g, " ")
+      .replace(/~/g, "~~")
+      .replace(/,/g, "~c")
+      .replace(/;/g, "~s")
+      .replace(/"/g, "~q")
+      .replace(/'/g, "~a")
+      .replace(/\|/g, "~p");
+  }
+
+  function showStatus(msg, isWarn = false) {
+    const el = $("status");
+    el.textContent = msg;
+    el.className = "status " + (isWarn ? "warn" : "ok");
+  }
+
+  function numOpt(id, def, min, max) {
+    const n = parseInt($(id).value, 10);
+    return Number.isNaN(n) ? def : Math.max(min, Math.min(max, n));
+  }
+
+  function decodeBytes(bytes, charsetHint) {
+    const list = [];
+    if (charsetHint) list.push(charsetHint.toLowerCase());
+    list.push("utf-8", "shift_jis", "euc-jp", "iso-8859-1");
+    for (const enc of list) {
+      try { return new TextDecoder(enc, { fatal: enc === "utf-8" }).decode(bytes); } catch {}
+    }
+    return new TextDecoder("utf-8").decode(bytes);
+  }
+
+  function bytesToLatin1(bytes) {
+    let out = "";
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      out += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    }
+    return out;
+  }
+
+  function decodeQuotedPrintable(rawStr) {
+    const norm = rawStr.replace(/\r?\n/g, "\r\n").replace(/=\r\n/g, "");
+    const out = [];
+    for (let i = 0; i < norm.length; i++) {
+      if (norm[i] === "=" && i + 2 < norm.length) {
+        const hex = norm.slice(i + 1, i + 3);
+        if (/^[0-9a-fA-F]{2}$/.test(hex)) {
+          out.push(parseInt(hex, 16));
+          i += 2;
+          continue;
+        }
+      }
+      out.push(norm.charCodeAt(i) & 0xff);
+    }
+    return new Uint8Array(out);
+  }
+
+  function decodeBase64ToBytes(rawStr) {
+    try {
+      const bin = atob(rawStr.replace(/\s+/g, ""));
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return out;
+    } catch { return new Uint8Array(0); }
+  }
+
+  function parseHeaders(headerText) {
+    const unfolded = headerText.replace(/\r?\n[ \t]+/g, " ");
+    const headers = {};
+    for (const line of unfolded.split(/\r?\n/)) {
+      const idx = line.indexOf(":");
+      if (idx > 0) headers[line.slice(0, idx).trim().toLowerCase()] = line.slice(idx + 1).trim();
+    }
+    return headers;
+  }
+
+  function parseParam(val, name) {
+    if (!val) return "";
+    const m = val.match(new RegExp(name + '\\s*=\\s*(?:"([^"]*)"|\'([^\']*)\'|([^;\\s]*))', "i"));
+    return m ? (m[1] ?? m[2] ?? m[3] ?? "").trim() : "";
+  }
+
+  function splitHeaderBody(text) {
+    const m = text.match(/\r?\n\r?\n/);
+    if (!m) return { headerText: "", bodyText: text };
+    return { headerText: text.slice(0, m.index), bodyText: text.slice(m.index + m[0].length) };
+  }
+
+  function parseMimeEntity(entityText, partsByLoc, partsByCid, htmlCandidates) {
+    const cleaned = entityText.replace(/^\uFEFF/, "").replace(/^(?:\r?\n)+/, "");
+    const { headerText, bodyText } = splitHeaderBody(cleaned);
+    const headers = parseHeaders(headerText);
+    const ctypeRaw = headers["content-type"] || "text/plain";
+    const ctype = ctypeRaw.split(";")[0].trim().toLowerCase();
+    const boundary = parseParam(ctypeRaw, "boundary");
+
+    if (ctype.startsWith("multipart/") && boundary) {
+      const chunks = bodyText.split("--" + boundary);
+      for (let i = 1; i < chunks.length; i++) {
+        let part = chunks[i];
+        if (part.startsWith("--")) break;
+        part = part.replace(/^\r?\n/, "").replace(/\r?\n$/, "");
+        if (part.trim()) parseMimeEntity(part, partsByLoc, partsByCid, htmlCandidates);
+      }
+      return;
+    }
+
+    const cte = (headers["content-transfer-encoding"] || "").trim().toLowerCase();
+    let payloadBytes;
+    if (cte === "base64") payloadBytes = decodeBase64ToBytes(bodyText);
+    else if (cte === "quoted-printable") payloadBytes = decodeQuotedPrintable(bodyText);
+    else {
+      payloadBytes = new Uint8Array(bodyText.length);
+      for (let i = 0; i < bodyText.length; i++) payloadBytes[i] = bodyText.charCodeAt(i) & 0xff;
+    }
+
+    const loc = (headers["content-location"] || "").trim();
+    const cid = (headers["content-id"] || "").trim().replace(/^<|>$/g, "");
+    const charset = parseParam(ctypeRaw, "charset");
+    const entry = { ctype, bytes: payloadBytes, charset, loc };
+    if (loc) partsByLoc.set(loc, entry);
+    if (cid) partsByCid.set(cid, entry);
+    if (ctype === "text/html") {
+      htmlCandidates.push({ size: payloadBytes.length, url: loc || "", html: decodeBytes(payloadBytes, charset) });
+    }
+  }
+
+  function lookupPart(ref, baseUrl, partsByLoc, partsByCid) {
+    if (!ref) return null;
+    if (ref.startsWith("cid:")) return partsByCid.get(ref.slice(4).trim().replace(/^<|>$/g, "")) || null;
+    if (partsByLoc.has(ref)) return partsByLoc.get(ref);
+    if (baseUrl) {
+      try {
+        const abs = new URL(ref, baseUrl).href;
+        if (partsByLoc.has(abs)) return partsByLoc.get(abs);
+      } catch {}
+    }
+    const baseName = ref.split("?")[0].split("#")[0].split("/").pop();
+    if (baseName) {
+      for (const [k, v] of partsByLoc.entries()) {
+        if (k.split("?")[0].split("/").pop() === baseName) return v;
+      }
+    }
+    return null;
+  }
+
+  function rgbToHex3(r, g, b) {
+    const h = (v) => Math.min(15, Math.floor(v / 16)).toString(16);
+    return "#" + h(r) + h(g) + h(b);
+  }
+
+  async function imageBytesToDataPx(bytes, mime, maxW, maxH) {
+    const blob = new Blob([bytes], { type: mime || "image/png" });
+    const url = URL.createObjectURL(blob);
+    try {
+      const img = await new Promise((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = reject;
+        el.src = url;
+      });
+      const iw = img.naturalWidth || img.width;
+      const ih = img.naturalHeight || img.height;
+      if (!iw || !ih) return null;
+      const scale = Math.min(maxW / iw, maxH / ih);
+      const nw = Math.max(1, Math.min(maxW, Math.round(iw * scale)));
+      const nh = Math.max(1, Math.min(maxH, Math.round(ih * scale)));
+      const cv = document.createElement("canvas");
+      cv.width = nw; cv.height = nh;
+      const ctx = cv.getContext("2d");
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, nw, nh);
+      ctx.drawImage(img, 0, 0, nw, nh);
+      const data = ctx.getImageData(0, 0, nw, nh).data;
+      const rows = [];
+      for (let y = 0; y < nh; y++) {
+        const cols = [];
+        for (let x = 0; x < nw; x++) {
+          const i = (y * nw + x) * 4;
+          cols.push(rgbToHex3(data[i], data[i + 1], data[i + 2]));
+        }
+        rows.push(cols.join(","));
+      }
+      return {
+        uri: "data:image/px," + nw + "x" + nh + ";" + rows.join(";"),
+        w: nw, h: nh,
+        dw: Math.min(220, nw * 4),
+        dh: Math.min(120, nh * 4),
+      };
+    } catch { return null; }
+    finally { URL.revokeObjectURL(url); }
+  }
+
+  function filterCss(rawCss, maxRules = 500) {
+    let css = rawCss.replace(/\/\*[\s\S]*?\*\//g, "");
+    css = css.replace(/@media([^{]*)\{((?:[^{}]|\{[^{}]*\})*)\}/gi, (_, cond, inner) => /print/i.test(cond) ? "" : inner);
+    const out = [];
+    const re = /([^{}]+)\{([^{}]+)\}/g;
+    let m;
+    while ((m = re.exec(css)) !== null) {
+      let sel = m[1].replace(/\s+/g, " ").trim().split(",")[0].trim();
+      if (!sel || sel.startsWith("@")) continue;
+      sel = sel.split(/[\s>+~]+/).pop().replace(/::?(?:before|after|hover|focus|active|visited)/g, "").trim();
+      if (!sel) continue;
+      const kept = [];
+      for (const d of m[2].split(";")) {
+        const idx = d.indexOf(":");
+        if (idx <= 0) continue;
+        const prop = d.slice(0, idx).trim().toLowerCase();
+        let val = d.slice(idx + 1).replace(/\s*!important\s*/gi, "").replace(/\s+/g, " ").trim();
+        if (!prop || !val) continue;
+        if (prop.startsWith("--") || SUPPORTED_CSS_PROPS.has(prop)) {
+          if (["border-radius", "padding", "margin", "font-size", "gap"].includes(prop)) {
+            const vm = val.match(/^(-?\d+(?:\.\d+)?)/);
+            if (vm) val = vm[1];
+          }
+          kept.push(prop + ":" + val);
+        }
+      }
+      if (kept.length) {
+        out.push(sel + "{" + kept.join(";") + ";}");
+        if (out.length >= maxRules) break;
+      }
+    }
+    return out.join("");
+  }
+
+  function escapeText(s) {
+    return s.replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  }
+
+  function escapeAttr(s) {
+    return s.replace(/[\r\n]+/g, " ").replace(/"/g, "'").trim();
+  }
+
+  function bakeStyleAttr(win, el) {
+    if (!win || el.nodeType !== Node.ELEMENT_NODE) return "";
+    const cs = win.getComputedStyle(el);
+    const decls = [];
+    if (cs.color) decls.push("color:" + cs.color);
+    if (cs.backgroundImage && cs.backgroundImage.includes("linear-gradient")) {
+      decls.push("background:" + cs.backgroundImage);
+    } else if (cs.backgroundColor && cs.backgroundColor !== "rgba(0, 0, 0, 0)" && cs.backgroundColor !== "transparent") {
+      decls.push("background:" + cs.backgroundColor);
+    }
+    const fs = Math.max(8, Math.min(18, Math.round(parseFloat(cs.fontSize) * 0.72)));
+    if (fs) decls.push("font-size:" + fs);
+    const pad = Math.min(12, Math.round(parseFloat(cs.paddingTop) * 0.6));
+    if (pad > 0) decls.push("padding:" + pad);
+    const rad = Math.min(12, Math.round(parseFloat(cs.borderTopLeftRadius) * 0.7));
+    if (rad > 0) decls.push("border-radius:" + rad);
+    if (cs.textAlign === "center" || cs.textAlign === "right") decls.push("text-align:" + cs.textAlign);
+    if (cs.boxShadow && cs.boxShadow !== "none") decls.push("box-shadow:1");
+    if (cs.borderTopWidth && parseFloat(cs.borderTopWidth) >= 1 && cs.borderTopColor && !cs.borderTopColor.includes("0)")) {
+      decls.push("border:1px solid " + cs.borderTopColor);
+    }
+    if (cs.display === "grid") {
+      const cols = (cs.gridTemplateColumns || "").trim().split(/\s+/).filter(Boolean).length;
+      if (cols >= 2 && cols <= 6) decls.push("display:grid;grid-template-columns:" + cols + ";gap:6");
+    } else if (cs.display === "flex" && cs.flexDirection === "row") {
+      decls.push("display:flex;gap:6");
+    }
+    return decls.join(";");
+  }
+
+  async function convertArrayBuffer(fileName, arrayBuffer) {
+    const imgW = numOpt("optW", 32, 4, 64);
+    const imgH = numOpt("optH", 20, 4, 48);
+    const maxImages = numOpt("optMaxImg", 8, 0, 20);
+    const chunkSize = numOpt("optChunk", 800, 100, 4000);
+    const bakeLayout = $("optBakeLayout").checked;
+
+    const bytes = new Uint8Array(arrayBuffer);
+    const latin1 = bytesToLatin1(bytes);
+    const partsByLoc = new Map();
+    const partsByCid = new Map();
+    const htmlCandidates = [];
+
+    if (/^content-type:\s*multipart\//im.test(latin1) || /\bmime-version:/im.test(latin1)) {
+      parseMimeEntity(latin1, partsByLoc, partsByCid, htmlCandidates);
+    }
+    htmlCandidates.sort((a, b) => b.size - a.size);
+    const rootPart = htmlCandidates[0] || { url: "mhtml://" + fileName, html: decodeBytes(bytes, "utf-8") };
+    const baseUrl = rootPart.url || "mhtml://" + fileName;
+
+    const doc = new DOMParser().parseFromString(rootPart.html, "text/html");
+    const rawTitle = (doc.title || fileName.replace(/\.[^.]+$/, "")).replace(/[\r\n]+/g, " ").trim();
+
+    const cssChunks = [];
+    for (const styleEl of doc.querySelectorAll("style")) cssChunks.push(styleEl.textContent || "");
+    for (const linkEl of doc.querySelectorAll('link[rel*="stylesheet" i]')) {
+      const part = lookupPart(linkEl.getAttribute("href") || "", baseUrl, partsByLoc, partsByCid);
+      if (part && part.ctype.includes("css")) cssChunks.push(decodeBytes(part.bytes, part.charset));
+    }
+
+    // Optional sandboxed iframe computed-style layout baker (scripts strictly blocked!)
+    let liveWin = null;
+    let liveBody = doc.body || doc.documentElement;
+    let sandboxFrame = null;
+    if (bakeLayout) {
+      sandboxFrame = document.createElement("iframe");
+      sandboxFrame.setAttribute("sandbox", "allow-same-origin");
+      sandboxFrame.style.cssText = "position:fixed;left:-2000px;top:0;width:960px;height:800px;border:0;visibility:hidden;";
+      document.body.appendChild(sandboxFrame);
+      const safeCss = cssChunks.join("\n").replace(/<\/style/gi, "");
+      const bodyClone = (doc.body ? doc.body.innerHTML : rootPart.html)
+        .replace(/<script\b[\s\S]*?<\/script>/gi, "")
+        .replace(/<noscript\b[\s\S]*?<\/noscript>/gi, "");
+      const sdoc = sandboxFrame.contentDocument;
+      sdoc.open();
+      sdoc.write("<!DOCTYPE html><html><head><style>" + safeCss + "</style></head><body>" + bodyClone + "</body></html>");
+      sdoc.close();
+      liveWin = sandboxFrame.contentWindow;
+      liveBody = sdoc.body;
+    }
+
+    const convertedImages = [];
+    const bodyOut = [];
+
+    async function walk(node) {
+      if (node.nodeType === Node.TEXT_NODE) {
+        const t = node.textContent.replace(/\s+/g, " ");
+        if (t.trim()) bodyOut.push(escapeText(t));
+        return;
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE) return;
+      const tag = node.tagName.toLowerCase();
+      if (DROP_SUBTREE.has(tag)) return;
+
+      if (liveWin) {
+        const cs = liveWin.getComputedStyle(node);
+        if (cs.display === "none" || cs.visibility === "hidden") return;
+      }
+
+      if (tag === "img") {
+        const src = node.getAttribute("src") || "";
+        if (convertedImages.length < maxImages) {
+          let pxInfo = null;
+          if (src.startsWith("data:image/px,")) {
+            const m = src.match(/^data:image\/px,(\d+)x(\d+);/);
+            pxInfo = { uri: src, w: m ? +m[1] : imgW, h: m ? +m[2] : imgH, dw: Math.min(220, (m ? +m[1] : imgW) * 4), dh: Math.min(120, (m ? +m[2] : imgH) * 4) };
+          } else if (src.startsWith("data:image/")) {
+            const m = src.match(/^data:(image\/[^;]+);base64,([\s\S]+)$/i);
+            if (m) pxInfo = await imageBytesToDataPx(decodeBase64ToBytes(m[2]), m[1], imgW, imgH);
+          } else {
+            const part = lookupPart(src, baseUrl, partsByLoc, partsByCid);
+            if (part && part.ctype.startsWith("image/")) pxInfo = await imageBytesToDataPx(part.bytes, part.ctype, imgW, imgH);
+          }
+          if (pxInfo) {
+            convertedImages.push(pxInfo);
+            bodyOut.push('<img src="' + pxInfo.uri + '" width="' + pxInfo.dw + '" height="' + pxInfo.dh + '">');
+            return;
+          }
+        }
+        const alt = (node.getAttribute("alt") || "").trim();
+        if (alt) bodyOut.push("<p>[画像: " + escapeText(alt) + "]</p>");
+        return;
+      }
+
+      const keep = KEEP_TAGS.has(tag);
+      if (keep) {
+        const attrs = [];
+        for (const k of ["id", "class", "href", "value", "width", "height", "type", "placeholder"]) {
+          const v = node.getAttribute(k);
+          if (v) attrs.push(k + '="' + escapeAttr(v) + '"');
+        }
+        for (const bk of ["checked", "open"]) {
+          if (node.hasAttribute(bk)) attrs.push(bk);
+        }
+        const baked = liveWin ? bakeStyleAttr(liveWin, node) : (node.getAttribute("style") || "");
+        if (baked) attrs.push('style="' + escapeAttr(baked) + '"');
+        bodyOut.push("<" + tag + (attrs.length ? " " + attrs.join(" ") : "") + ">");
+      }
+      if (!VOID_TAGS.has(tag)) {
+        for (const ch of node.childNodes) await walk(ch);
+        if (keep) bodyOut.push("</" + tag + ">");
+      }
+    }
+
+    await walk(liveBody);
+    if (sandboxFrame) sandboxFrame.remove();
+
+    const filteredCss = filterCss(cssChunks.join("\n"));
+    const safeTitle = rawTitle.replace(/[<>]/g, "") || "MHTMLページ";
+    const htmlParts = ["<!DOCTYPE html><html><head><title>" + safeTitle + "</title>"];
+    if (filteredCss) htmlParts.push("<style>" + filteredCss + "</style>");
+    htmlParts.push("</head><body>" + bodyOut.join("") + "</body></html>");
+    const outHtml = htmlParts.join("").replace(/[\r\n]+/g, " ").trim();
+
+    const safeUrl = baseUrl.replace(/[\r\n]+/g, " ").trim();
+    const encHtml = mhtmlEscape(outHtml);
+    const lines = ["MHTML_V2", "URL:" + mhtmlEscape(safeUrl), "TITLE:" + mhtmlEscape(safeTitle)];
+    for (let i = 0; i < encHtml.length; i += chunkSize) lines.push("HTML:" + encHtml.slice(i, i + chunkSize));
+
+    finishOutput(fileName, safeTitle, safeUrl, lines.join("\n"), convertedImages, lines.length);
+  }
+
+  function finishOutput(fileName, title, url, txt, convertedImages, lineCount) {
+    lastOutput = txt;
+    lastFilename = fileName.replace(/\.[^.]+$/, "") + "_scratch.txt";
+    $("stTitle").textContent = title;
+    $("stUrl").textContent = url;
+    $("stImgs").textContent = String(convertedImages.length);
+    $("stSize").textContent = lineCount + " 行 / " + new Blob([txt]).size.toLocaleString() + " B";
+    $("output").value = txt;
+    $("resultCard").style.display = "block";
+    renderPreviews(convertedImages);
+    showStatus("変換完了 (MHTML_V2 PapaParse安全): " + fileName + " → " + lastFilename + "（" + lineCount + "行・画像" + convertedImages.length + "件）");
+  }
+
+  function renderPreviews(imgs) {
+    const wrap = $("previewWrap");
+    const grid = $("previewGrid");
+    grid.innerHTML = "";
+    if (!imgs.length) { wrap.style.display = "none"; return; }
+    wrap.style.display = "block";
+    imgs.forEach((info, idx) => {
+      const m = info.uri.match(/^data:image\/px,(\d+)x(\d+);(.*)$/);
+      if (!m) return;
+      const w = +m[1], h = +m[2], rows = m[3].split(";");
+      const cv = document.createElement("canvas");
+      cv.width = w; cv.height = h;
+      cv.style.width = Math.max(64, w * 4) + "px";
+      cv.style.height = Math.max(40, h * 4) + "px";
+      const ctx = cv.getContext("2d");
+      rows.forEach((row, y) => row.split(",").forEach((col, x) => { ctx.fillStyle = col || "#fff"; ctx.fillRect(x, y, 1, 1); }));
+      const item = document.createElement("div");
+      item.className = "preview-item";
+      item.appendChild(cv);
+      const cap = document.createElement("div");
+      cap.textContent = "#" + (idx + 1) + " (" + w + "×" + h + ")";
+      item.appendChild(cap);
+      grid.appendChild(item);
+    });
+  }
+
+  function makeCorpSampleMhtml() {
+    const cv = document.createElement("canvas");
+    cv.width = 80; cv.height = 48;
+    const ctx = cv.getContext("2d");
+    ctx.fillStyle = "#e8f0fe"; ctx.fillRect(0, 0, 80, 48);
+    ctx.fillStyle = "#0b57d0"; ctx.fillRect(8, 8, 64, 32);
+    ctx.fillStyle = "#fbbc04"; ctx.beginPath(); ctx.arc(40, 24, 12, 0, Math.PI * 2); ctx.fill();
+    const b64 = cv.toDataURL("image/png").split(",")[1];
+    const sClose = "<" + "/script>";
+    const sample = [
+      "From: <Saved by ScratchChrome>",
+      "MIME-Version: 1.0",
+      'Content-Type: multipart/related; boundary="CORP_BOUND"',
+      "",
+      "--CORP_BOUND",
+      "Content-Type: text/html; charset=utf-8",
+      "Content-Location: https://acme.example.jp/",
+      "",
+      "<!DOCTYPE html><html><head><title>ACME技術株式会社 - 公式サイト</title>",
+      '<link rel="stylesheet" href="https://acme.example.jp/style.css">',
+      '<script>if (1 < 2 && 3 > 1) { alert("LEAK"); }' + sClose,
+      "</head><body>",
+      '<header class="hdr"><div>ACME 技術株式会社</div><a href="https://acme.example.jp/">ホーム</a><a href="#news">お知らせ</a></header>',
+      '<section class="hero"><h1>次世代クラウドで未来を創る</h1><p>企業HPレイアウト維持・スクリプト遮断テスト</p></section>',
+      '<div class="grid"><article class="card"><h2>高速基盤</h2><p>安定稼働</p></article><article class="card"><h2>AI分析</h2><p>自動化</p></article><article class="card"><h2>画像</h2><img src="https://acme.example.jp/logo.png" alt="ロゴ"></article></div>',
+      "</body></html>",
+      "--CORP_BOUND",
+      "Content-Type: text/css; charset=utf-8",
+      "Content-Location: https://acme.example.jp/style.css",
+      "",
+      "body{background:#f5f7fb;color:#1f2430;padding:8px;}",
+      ".hdr{display:flex;background:#fff;padding:8px;}",
+      ".hero{background:linear-gradient(90deg,#0b57d0,#3f83f8);color:#fff;border-radius:10px;padding:12px;text-align:center;}",
+      ".grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;}",
+      ".card{background:#fff;border:1px solid #d8e0ed;border-radius:8px;padding:8px;}",
+      "--CORP_BOUND",
+      "Content-Type: image/png",
+      "Content-Transfer-Encoding: base64",
+      "Content-Location: https://acme.example.jp/logo.png",
+      "",
+      b64,
+      "--CORP_BOUND--",
+    ].join("\r\n");
+    return new TextEncoder().encode(sample).buffer;
+  }
+
+  const API_BASE = location.protocol.startsWith("http") ? location.origin : "http://127.0.0.1:8765";
+  if ($("btnTurboWarp")) $("btnTurboWarp").href = API_BASE + "/play";
+
+  async function checkLiveServer() {
+    try {
+      const res = await fetch(API_BASE + "/api/status");
+      const data = await res.json();
+      if (data.ok) {
+        $("engineStatus").textContent = "🟢 Python サーバー接続中 (" + data.engine + " / " + data.binary + ")";
+        $("engineStatus").style.color = "#137333";
+        $("liveBanner").style.background = "#e6f4ea";
+        $("liveBanner").style.borderColor = "#a8dab5";
+        if (data.turbowarp_url) $("btnTurboWarp").href = data.turbowarp_url.startsWith("http") ? data.turbowarp_url : (API_BASE + data.turbowarp_url);
+        return true;
+      }
+    } catch {}
+    return false;
+  }
+  let serverOnline = false;
+  checkLiveServer().then((ok) => { serverOnline = ok; });
+
+  async function handleFile(file) {
+    if (!file) return;
+    try {
+      const mode = $("exportMode").value;
+      if (serverOnline && mode === "fb1") {
+        showStatus("Real Chromium で完全描画変換中: " + file.name);
+        const buf = await file.arrayBuffer();
+        const res = await fetch(API_BASE + "/api/convert_mhtml?mode=fb1", { method: "POST", body: buf });
+        const data = await res.json();
+        if (!data.ok) throw new Error(data.error || "convert failed");
+        finishOutput(file.name, data.title, data.url, data.text, [], data.lines);
+        return;
+      }
+      const buf = await file.arrayBuffer();
+      lastSource = { name: file.name, buf };
+      await convertArrayBuffer(file.name, buf);
+    } catch (e) {
+      showStatus("変換エラー: " + e.message, true);
+    }
+  }
+
+  // Prevent browser navigating away if user drops slightly outside dropzone
+  window.addEventListener("dragover", (e) => e.preventDefault());
+  window.addEventListener("drop", (e) => e.preventDefault());
+
+  const drop = $("dropzone");
+  const fileInput = $("fileInput");
+  $("btnPick").addEventListener("click", (e) => { e.stopPropagation(); fileInput.click(); });
+  $("btnCorpSample").addEventListener("click", async (e) => {
+    e.stopPropagation();
+    const buf = makeCorpSampleMhtml();
+    lastSource = { name: "corp_sample.mhtml", buf };
+    await convertArrayBuffer("corp_sample.mhtml", buf);
+  });
+  drop.addEventListener("click", () => fileInput.click());
+  drop.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); fileInput.click(); } });
+  fileInput.addEventListener("change", () => {
+    if (fileInput.files && fileInput.files[0]) handleFile(fileInput.files[0]);
+    fileInput.value = "";
+  });
+  ["dragenter", "dragover"].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add("dragover"); }));
+  ["dragleave", "drop"].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove("dragover"); }));
+  drop.addEventListener("drop", (e) => {
+    if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]) handleFile(e.dataTransfer.files[0]);
+  });
+
+  $("btnConvertPaste").addEventListener("click", async () => {
+    const raw = $("pasteHtmlBox").value.trim();
+    if (!raw) { showStatus("HTMLコードを貼り付けてください。", true); return; }
+    const buf = new TextEncoder().encode(raw).buffer;
+    try {
+      const mode = $("exportMode").value;
+      if (serverOnline && mode === "fb1") {
+        showStatus("Real Chromium で貼り付けた統合型HTMLを完全描画変換中...");
+        const res = await fetch(API_BASE + "/api/convert_mhtml?mode=fb1", { method: "POST", body: buf });
+        const data = await res.json();
+        if (!data.ok) throw new Error(data.error || "convert failed");
+        finishOutput("pasted_site.html", data.title, data.url, data.text, [], data.lines);
+        return;
+      }
+      lastSource = { name: "pasted_site.html", buf };
+      await convertArrayBuffer("pasted_site.html", buf);
+    } catch (e) {
+      showStatus("変換エラー: " + e.message, true);
+    }
+  });
+
+  $("btnFetch").addEventListener("click", async () => {
+    const url = $("urlInput").value.trim();
+    if (!url) { showStatus("URLを入力してください。", true); return; }
+    const mode = $("exportMode").value;
+    showStatus("Python Chromium エンジン経由で取得・描画中: " + url);
+    try {
+      const api = API_BASE + "/api/fetch?mode=" + encodeURIComponent(mode) + "&url=" + encodeURIComponent(url);
+      const res = await fetch(api);
+      const data = await res.json();
+      if (!data.ok) throw new Error(data.error || "fetch failed");
+      finishOutput("fetched_" + mode + ".mhtml", data.title, data.url, data.text, [], data.lines);
+    } catch (e) {
+      showStatus("Chromium サーバーに接続できませんでした。start_https_bridge.bat を起動してから再試行してください (" + e.message + ")", true);
+    }
+  });
+
+  ["optW", "optH", "optMaxImg", "optChunk", "optBakeLayout"].forEach((id) => {
+    $(id).addEventListener("change", () => { if (lastSource) convertArrayBuffer(lastSource.name, lastSource.buf); });
+  });
+
+  $("btnCopy").addEventListener("click", async () => {
+    if (!lastOutput) return;
+    try { await navigator.clipboard.writeText(lastOutput); showStatus("コピーしました。"); }
+    catch { $("output").select(); document.execCommand("copy"); showStatus("選択・コピーしました。"); }
+  });
+
+  $("btnDownload").addEventListener("click", () => {
+    if (!lastOutput) return;
+    const blob = new Blob([lastOutput], { type: "text/plain;charset=utf-8" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = lastFilename;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    showStatus(lastFilename + " をダウンロードしました。Scratch の MHTML_IMPORT リストにインポートしてください。");
+  });
+})();
+</script>
+</body>
+</html>

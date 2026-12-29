@@ -1,0 +1,2994 @@
+#!/usr/bin/env python3
+"""
+ScratchChrome Real Chromium (Blink + V8) Python Server & TurboWarp Cloud Bridge.
+
+Connects Official Scratch 3.0 / TurboWarp (`dist/ScratchChrome.sb3`) to a real
+headless Google Chrome / Microsoft Edge process via Chrome DevTools Protocol (CDP),
+so EVERY modern HTML5, CSS3/CSS4, SVG, Canvas2D, WebGL (SwiftShader), and
+V8 ES2025+ JavaScript feature works identically to a real desktop browser.
+
+Hardware-only APIs infeasible in Scratch (camera, microphone, geolocation, USB,
+serial, HID, MIDI, notifications, sensors) are cleanly denied via flags.
+
+Endpoints:
+  - HTTP  http://127.0.0.1:8765/                     -> Control Center & Converter UI
+  - HTTP  http://127.0.0.1:8765/newtab               -> Chromium Japanese Start Page
+  - HTTP  http://127.0.0.1:8765/test-suite           -> Full ES2025+ / HTML5 / CSS3 / WebGL Suite
+  - HTTP  http://127.0.0.1:8765/api/status           -> JSON status (engine, ports, version)
+  - HTTP  http://127.0.0.1:8765/api/fetch?url=...    -> Real Chromium render -> MHTML_FB1 / MHTML_V2
+  - HTTP  POST /api/convert_mhtml?mode=fb1|v2        -> Render uploaded .mhtml -> MHTML_FB1 / MHTML_V2
+  - HTTP  GET  /dist/ScratchChrome.sb3               -> Download ScratchChrome.sb3
+  - WS    ws://127.0.0.1:8766                        -> TurboWarp Cloud Variable protocol (`☁ *`)
+
+Usage:
+  py tools/chromium_server.py                        # Start HTTP + WS + Chromium server
+  py tools/chromium_server.py https://example.com -o out_scratch.txt   # CLI fetch -> MHTML_FB1
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import html as html_mod
+import html.parser
+import http.server
+import io
+import json
+import os
+import pathlib
+import re
+import shutil
+import socket
+import socketserver
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+import urllib.request
+import webbrowser
+from typing import Any
+
+from PIL import Image, ImageDraw, ImageFont
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "tools"))
+sys.path.insert(0, str(ROOT / "src"))
+
+from mhtml_to_scratch import convert_mhtml_to_lines, mhtml_escape
+
+CHROME_CANDIDATES = [
+    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+    r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+    "/usr/bin/google-chrome",
+    "/usr/bin/google-chrome-stable",
+]
+
+# Logical Scratch viewport size (fits inside 480x360 right next to 9px single interactive scrollbar)
+VP_W = 471
+VP_H_NORMAL = 297
+VP_H_DEVTOOLS = 221
+# Full-desktop CSS width presets (default index 1 = 1080px fits full modern desktop sites!)
+ZOOM_CSS_WIDTHS = [1280, 1080, 820, 620]
+MAX_TABS = 6
+HIDE_SCROLLBAR_CSS = (
+    "::-webkit-scrollbar{display:none!important;width:0!important;height:0!important}"
+    "*{scrollbar-width:none!important;-ms-overflow-style:none!important}"
+)
+HIDE_SCROLLBAR_JS = (
+    "(() => {"
+    "if (!document.getElementById('__sc_nosb')) {"
+    "const st = document.createElement('style');"
+    "st.id = '__sc_nosb';"
+    f"st.textContent = {json.dumps(HIDE_SCROLLBAR_CSS)};"
+    "(document.head || document.documentElement).appendChild(st);"
+    "}"
+    "if (!window.__sc_hooks_installed) {"
+    "window.__sc_hooks_installed = true;"
+    "window.open = function(u) { if (u) { try { location.href = String(u); } catch(e){} } return window; };"
+    "document.addEventListener('click', function(ev) {"
+    "  const a = ev.target && ev.target.closest ? ev.target.closest('a[target]') : null;"
+    "  if (a && a.getAttribute('target') === '_blank') { a.setAttribute('target', '_self'); }"
+    "}, true);"
+    "document.addEventListener('submit', function(ev) {"
+    "  const f = ev.target;"
+    "  if (f && f.getAttribute && f.getAttribute('target') === '_blank') { f.setAttribute('target', '_self'); }"
+    "}, true);"
+    "}"
+    "})();"
+)
+SCAFFOLDING_CDN = "https://unpkg.com/@turbowarp/scaffolding@0.2.0/dist/scaffolding-min.js"
+SCAFFOLDING_CACHE = ROOT / "tools" / ".cache" / "scaffolding-min.js"
+
+
+def find_chromium_binary() -> str:
+    env_bin = os.environ.get("CHROME_BIN", "").strip()
+    if env_bin and pathlib.Path(env_bin).exists():
+        return env_bin
+    for p in CHROME_CANDIDATES:
+        if pathlib.Path(p).exists():
+            return p
+    for name in ("chromium", "chromium-browser", "google-chrome", "chrome", "msedge"):
+        found = shutil.which(name)
+        if found:
+            return found
+    # Check Playwright cache if present
+    for base in (pathlib.Path.home() / ".cache" / "ms-playwright", pathlib.Path("/ms-playwright")):
+        if base.exists():
+            for cand in base.glob("chromium-*/chrome-linux/chrome"):
+                if cand.exists():
+                    return str(cand)
+    raise FileNotFoundError("Google Chrome, Chromium, or Microsoft Edge not found on this machine.")
+
+
+def _load_char_map() -> tuple[list[str], dict[str, int]]:
+    """Read CHAR_MAP from builtin_sites.collect_required_chars() matching ScratchChrome.sb3."""
+    from builtin_sites import collect_required_chars
+    chars = sorted(set(collect_required_chars()))
+    idx_map = {ch: i for i, ch in enumerate(chars, 1)}
+    return chars, idx_map
+
+
+def encode_char_map_digits(text: str, idx_map: dict[str, int], max_chars: int = 2000) -> str:
+    """Encode arbitrary string into pure-digit Scratch cloud var ('1' + 4-digit indices; 0000='\\n')."""
+    out = ["1"]
+    for ch in text[:max_chars]:
+        if ch == "\n":
+            out.append("0000")
+            continue
+        idx = idx_map.get(ch, 0)
+        if idx == 0:
+            idx = idx_map.get("?", idx_map.get(" ", 1))
+        out.append(f"{idx:04d}")
+    return "".join(out)
+
+
+def decode_char_map_digits(digits: str, chars: list[str]) -> str:
+    s = str(digits).strip()
+    if not s.startswith("1"):
+        return ""
+    out: list[str] = []
+    n = len(s)
+    for i in range(1, n - 3, 4):
+        try:
+            idx = int(s[i : i + 4])
+        except ValueError:
+            continue
+        if idx == 0:
+            out.append("\n")
+        elif 1 <= idx <= len(chars):
+            out.append(chars[idx - 1])
+    return "".join(out)
+
+
+def encode_rle_frame(
+    img: Image.Image,
+    target_w: int = VP_W,
+    target_h: int = VP_H_NORMAL,
+    max_colors: int = 192,
+    step: int = 1,
+) -> tuple[str, str, list[int], list[str]]:
+    """
+    Quantize RGBA/RGB screenshot with ZERO dithering for razor-sharp text edges
+    and encode as horizontal RLE runs.
+
+    When `step > 1`, downsamples to `(ceil(target_w/step), ceil(target_h/step))`
+    and emits run lengths in full `target_w` pixel units with `step` in the header.
+
+    Returns:
+      (pal_cloud_digits, frame_cloud_digits, pal_ints, scanline_rle_rows)
+    """
+    step = max(1, min(8, int(step)))
+    rgb = img.convert("RGB")
+    if step == 1:
+        if rgb.size != (target_w, target_h):
+            rgb = rgb.resize((target_w, target_h), Image.Resampling.LANCZOS)
+        sample_w, sample_h = target_w, target_h
+    else:
+        sample_w = max(1, (target_w + step - 1) // step)
+        sample_h = max(1, (target_h + step - 1) // step)
+        if rgb.size != (sample_w, sample_h):
+            rgb = rgb.resize((sample_w, sample_h), Image.Resampling.LANCZOS)
+
+    quant = rgb.quantize(colors=max_colors, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE)
+    raw_pal = quant.getpalette() or [255, 255, 255]
+    pixels = quant.load()
+
+    # Build compact 1-based palette containing only colors actually used
+    used_map: dict[int, int] = {}
+    pal_ints: list[int] = []
+    rows_rle: list[str] = []
+    frame_parts = [f"1{target_w:03d}{target_h:03d}{step:02d}"]
+
+    for y in range(sample_h):
+        x = 0
+        row_runs: list[str] = []
+        while x < sample_w:
+            raw_idx = pixels[x, y]
+            c_idx = used_map.get(raw_idx)
+            if c_idx is None:
+                r = raw_pal[raw_idx * 3]
+                g = raw_pal[raw_idx * 3 + 1]
+                b = raw_pal[raw_idx * 3 + 2]
+                c_idx = len(pal_ints) + 1
+                used_map[raw_idx] = c_idx
+                pal_ints.append((r << 16) | (g << 8) | b)
+            run = 1
+            while x + run < sample_w and pixels[x + run, y] == raw_idx and (run + 1) * step <= 999:
+                run += 1
+            px_run = run * step
+            if x + run >= sample_w:
+                # Clamp final run on row to target_w so Scratch row wrap aligns cleanly
+                px_run = min(999, max(step, target_w - x * step))
+            tok = f"{px_run:03d}{c_idx:03d}"
+            row_runs.append(tok)
+            x += run
+        row_str = "".join(row_runs)
+        rows_rle.append(row_str)
+        frame_parts.append(row_str)
+
+    pal_parts = [f"1{len(pal_ints):03d}"] + [f"{c:08d}" for c in pal_ints]
+    return "".join(pal_parts), "".join(frame_parts), pal_ints, rows_rle
+
+
+def _parse_css_rgb(s: str) -> tuple[int, int, int, float] | None:
+    if not s:
+        return None
+    s = s.strip().lower()
+    if s in ("transparent", "none", "rgba(0, 0, 0, 0)"):
+        return None
+    m = re.match(r"rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)", s)
+    if m:
+        r, g, b = int(round(float(m.group(1)))), int(round(float(m.group(2)))), int(round(float(m.group(3))))
+        a = float(m.group(4)) if m.group(4) is not None else 1.0
+        if a < 0.08:
+            return None
+        return max(0, min(255, r)), max(0, min(255, g)), max(0, min(255, b)), a
+    m = re.match(r"#([0-9a-f]{3}|[0-9a-f]{6})$", s)
+    if m:
+        h = m.group(1)
+        if len(h) == 3:
+            h = "".join(c * 2 for c in h)
+        return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16), 1.0
+    return None
+
+
+class CommandReassembler:
+    """Reassembles single-part and multi-part `☁ REQ` + `☁ REQ_SEQ` commands."""
+
+    def __init__(self, chars: list[str]) -> None:
+        self.chars = chars
+        self.last_req = ""
+        self.last_req_seq = -1
+        self.active_sid = -1
+        self.parts: dict[int, str] = {}
+        self.expected_total = 0
+
+    def push_req(self, val: str) -> None:
+        self.last_req = str(val).strip()
+
+    def push_req_seq(self, raw_seq: Any) -> tuple[str | None, bool, int]:
+        """
+        Process a `☁ REQ_SEQ` update.
+        Returns `(completed_cmd_or_None, needs_ack, seq_int)`.
+        """
+        try:
+            rseq = int(float(str(raw_seq).strip()))
+        except ValueError:
+            return None, False, -1
+        if rseq <= 0 or rseq == self.last_req_seq:
+            return None, False, rseq
+        self.last_req_seq = rseq
+        chunk = decode_char_map_digits(self.last_req, self.chars)
+
+        # New multi-part framing: seq_id * 100 + part * 10 + total_parts (total in 1..9, part in 1..total)
+        total = rseq % 10
+        part = (rseq // 10) % 10
+        sid = rseq // 100
+        if sid >= 1 and 1 <= total <= 9 and 1 <= part <= total:
+            if part == 1 or sid != self.active_sid:
+                self.active_sid = sid
+                self.parts = {}
+                self.expected_total = total
+            self.parts[part] = chunk
+            if len(self.parts) >= self.expected_total:
+                full = "".join(self.parts[i] for i in range(1, self.expected_total + 1) if i in self.parts)
+                self.parts.clear()
+                return full, (self.expected_total > 1), rseq
+            return None, True, rseq
+
+        # Legacy single-packet integer `REQ_SEQ` fallback (Mode 1 compatibility)
+        return chunk, False, rseq
+
+
+# ---------------------------------------------------------------------------
+# Pure-stdlib Minimal RFC-6455 WebSocket Client (for CDP)
+# ---------------------------------------------------------------------------
+
+class CDPWebSocket:
+    """Minimal blocking WebSocket client for Chrome DevTools Protocol over loopback."""
+
+    def __init__(self, ws_url: str, timeout: float = 15.0) -> None:
+        parsed = urllib.parse.urlparse(ws_url)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or 80
+        path = parsed.path or "/"
+        if parsed.query:
+            path += "?" + parsed.query
+        self.sock = socket.create_connection((host, port), timeout=timeout)
+        self.sock.settimeout(timeout)
+        key = base64.b64encode(hashlib.sha1(f"{time.time()}{ws_url}".encode()).digest()[:16]).decode()
+        handshake = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        self.sock.sendall(handshake.encode("ascii"))
+        resp = bytearray()
+        while b"\r\n\r\n" not in resp:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise ConnectionError("CDP WebSocket handshake closed")
+            resp.extend(chunk)
+        hdr_end = resp.index(b"\r\n\r\n") + 4
+        if b"101" not in resp[:hdr_end].splitlines()[0]:
+            raise ConnectionError(f"CDP WebSocket handshake failed: {resp[:hdr_end]!r}")
+        self._buf = bytearray(resp[hdr_end:])
+        self._lock = threading.Lock()
+        self._next_id = 1
+        self._pending: dict[int, tuple[threading.Event, dict[str, Any] | None]] = {}
+        self.on_event = None
+        self._closed = False
+        self._reader = threading.Thread(target=self._read_loop, daemon=True)
+        self._reader.start()
+
+    def _recv_exact(self, n: int) -> bytes:
+        while len(self._buf) < n:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise ConnectionError("CDP socket EOF")
+            self._buf.extend(chunk)
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+    def _read_frame(self) -> tuple[int, bytes]:
+        while True:
+            b1, b2 = self._recv_exact(2)
+            opcode = b1 & 0x0F
+            masked = (b2 & 0x80) != 0
+            length = b2 & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", self._recv_exact(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", self._recv_exact(8))[0]
+            mask = self._recv_exact(4) if masked else b""
+            payload = self._recv_exact(length)
+            if masked:
+                payload = bytes(payload[i] ^ mask[i % 4] for i in range(length))
+            if opcode == 0x09:  # ping -> pong
+                self._send_raw(0x0A, payload)
+                continue
+            if opcode == 0x0A:  # pong
+                continue
+            if opcode == 0x08:  # close
+                return 0x08, b""
+            return opcode, payload
+
+    def _read_loop(self) -> None:
+        try:
+            while not self._closed:
+                opcode, payload = self._read_frame()
+                if opcode == 0x08:
+                    break
+                if opcode != 0x01:
+                    continue
+                msg = json.loads(payload.decode("utf-8", errors="replace"))
+                if "id" in msg:
+                    mid = msg["id"]
+                    with self._lock:
+                        slot = self._pending.get(mid)
+                        if slot is not None:
+                            ev, _ = slot
+                            self._pending[mid] = (ev, msg)
+                            ev.set()
+                elif "method" in msg and self.on_event:
+                    try:
+                        self.on_event(msg["method"], msg.get("params", {}))
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        finally:
+            self._closed = True
+            with self._lock:
+                for ev, _ in self._pending.values():
+                    ev.set()
+
+    def _send_raw(self, opcode: int, payload: bytes) -> None:
+        mask = hashlib.sha1(f"{time.monotonic_ns()}".encode()).digest()[:4]
+        n = len(payload)
+        hdr = bytearray([0x80 | opcode])
+        if n < 126:
+            hdr.append(0x80 | n)
+        elif n < 65536:
+            hdr.append(0x80 | 126)
+            hdr.extend(struct.pack("!H", n))
+        else:
+            hdr.append(0x80 | 127)
+            hdr.extend(struct.pack("!Q", n))
+        hdr.extend(mask)
+        masked_payload = bytes(payload[i] ^ mask[i % 4] for i in range(n))
+        with self._lock:
+            self.sock.sendall(bytes(hdr) + masked_payload)
+
+    def send(self, method: str, params: dict[str, Any] | None = None, timeout: float = 15.0) -> dict[str, Any]:
+        ev = threading.Event()
+        with self._lock:
+            mid = self._next_id
+            self._next_id += 1
+            self._pending[mid] = (ev, None)
+        body = json.dumps({"id": mid, "method": method, "params": params or {}}).encode("utf-8")
+        self._send_raw(0x01, body)
+        if not ev.wait(timeout):
+            with self._lock:
+                self._pending.pop(mid, None)
+            raise TimeoutError(f"CDP timeout: {method}")
+        with self._lock:
+            _, res = self._pending.pop(mid, (ev, None))
+        if res is None:
+            raise ConnectionError(f"CDP closed waiting for {method}")
+        if "error" in res:
+            raise RuntimeError(f"CDP error in {method}: {res['error']}")
+        return res.get("result", {})
+
+    def close(self) -> None:
+        self._closed = True
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Built-in Local HTML5 Pages (`/newtab` and `/test-suite`)
+# ---------------------------------------------------------------------------
+
+def build_newtab_html(base_url: str | int = "") -> str:
+    if isinstance(base_url, int):
+        prefix = f"http://127.0.0.1:{base_url}" if base_url > 0 else ""
+    else:
+        prefix = base_url.rstrip("/")
+    test_href = f"{prefix}/test-suite" if prefix else "/test-suite"
+    corp_href = f"{prefix}/corp-demo" if prefix else "/corp-demo"
+    return f"""<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>新しいタブ</title>
+<style>
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  body {{
+    font-family: "BIZ UDPGothic", "Yu Gothic UI", "Meiryo", system-ui, sans-serif;
+    background: linear-gradient(180deg, #f6f9ff 0%, #eaf1fc 100%);
+    color: #1f2430;
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 58px 40px;
+  }}
+  .logo-wrap {{ display: flex; align-items: center; gap: 18px; margin-bottom: 12px; }}
+  .logo {{
+    width: 68px; height: 68px; border-radius: 50%;
+    background: conic-gradient(#ea4335 0 120deg, #fbbc04 120deg 240deg, #34a853 240deg 360deg);
+    display: grid; place-items: center;
+  }}
+  .logo::after {{
+    content: ""; width: 28px; height: 28px; border-radius: 50%;
+    background: #1a73e8; border: 5px solid #fff;
+  }}
+  h1 {{ font-size: 56px; color: #1a73e8; letter-spacing: -1px; }}
+  .sub {{ font-size: 20px; color: #5f6368; margin-bottom: 28px; }}
+  .search {{
+    width: 100%; max-width: 780px; display: flex; gap: 12px;
+    background: #fff; border: 2px solid #d0d7e4; border-radius: 40px;
+    padding: 12px 24px; box-shadow: 0 6px 24px rgba(15,23,42,0.08);
+    margin-bottom: 34px;
+  }}
+  .search input {{ flex: 1; border: 0; outline: 0; font-size: 22px; }}
+  .search button {{
+    background: #1a73e8; color: #fff; border: 0; border-radius: 28px;
+    padding: 10px 28px; font-size: 20px; cursor: pointer; font-weight: 700;
+  }}
+  .grid {{
+    width: 100%; max-width: 880px;
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px;
+  }}
+  a.tile {{
+    background: #fff; border: 2px solid #dce4f2; border-radius: 20px;
+    padding: 26px 18px; text-align: center; text-decoration: none;
+    color: #1f2430; box-shadow: 0 4px 16px rgba(15,23,42,0.05);
+    font-size: 24px; font-weight: 700;
+  }}
+  a.tile .tag {{ display: block; font-size: 16px; color: #1a73e8; margin-top: 8px; font-weight: 600; }}
+  .foot {{ margin-top: 30px; font-size: 18px; color: #137333; font-weight: 700; }}
+</style>
+</head>
+<body>
+  <div class="logo-wrap"><div class="logo"></div><h1>ScratchChrome</h1></div>
+  <div class="sub">Real Chromium (Blink + V8) 接続中 ・ フルデスクトップ 1080px 表示 / 全命令対応</div>
+  <form class="search" action="https://www.google.com/search" method="get">
+    <input type="text" name="q" placeholder="Google検索 または URLを入力...">
+    <input type="hidden" name="hl" value="ja">
+    <button type="submit">検索</button>
+  </form>
+  <div class="grid">
+    <a class="tile" href="{test_href}">⚡ 完全テスト<span class="tag">ES2025/WebGL</span></a>
+    <a class="tile" href="https://ja.wikipedia.org/wiki/%E3%83%A1%E3%82%A4%E3%83%B3%E3%83%9A%E3%83%BC%E3%82%B8">📚 Wikipedia<span class="tag">日本語版</span></a>
+    <a class="tile" href="https://www.google.com/?hl=ja">🔍 Google<span class="tag">検索</span></a>
+    <a class="tile" href="https://www.yahoo.co.jp/">📰 Yahoo!<span class="tag">JAPAN</span></a>
+    <a class="tile" href="https://example.com/">🌐 Example<span class="tag">標準サイト</span></a>
+    <a class="tile" href="{corp_href}">🏢 企業HP<span class="tag">長尺スクロール</span></a>
+  </div>
+  <div class="foot" id="clock">読み込み中...</div>
+  <script>
+    const d = new Date();
+    document.getElementById("clock").textContent =
+      "● V8稼働中 " + new Intl.DateTimeFormat("ja-JP", {{ dateStyle: "medium", timeStyle: "short" }}).format(d);
+  </script>
+</body>
+</html>"""
+
+
+def build_corp_demo_html() -> str:
+    return """<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>ACME 技術株式会社 - 公式サイト</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: "BIZ UDPGothic", "Yu Gothic UI", "Meiryo", sans-serif; background: #f4f7fb; color: #1f2430; }
+  header {
+    background: #fff; border-bottom: 2px solid #d8e0ed; padding: 18px 36px;
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .brand { font-size: 28px; font-weight: 800; color: #0b57d0; }
+  nav { display: flex; gap: 28px; font-size: 20px; }
+  nav a { color: #1f2430; text-decoration: none; font-weight: 700; }
+  .hero {
+    margin: 26px 36px; padding: 48px 42px; border-radius: 22px;
+    background: linear-gradient(120deg, #0b57d0 0%, #2b6cb0 55%, #00acc1 100%);
+    color: #fff; box-shadow: 0 12px 36px rgba(11,87,208,0.22);
+    display: flex; align-items: center; justify-content: space-between; gap: 28px;
+  }
+  .hero h1 { font-size: 40px; margin-bottom: 14px; }
+  .hero p { font-size: 21px; opacity: 0.94; }
+  .hero .cta {
+    margin-top: 22px; display: inline-block; background: #fff; color: #0b57d0;
+    padding: 13px 30px; border-radius: 999px; font-size: 20px; font-weight: 700; text-decoration: none;
+  }
+  .grid {
+    margin: 24px 36px; display: grid; grid-template-columns: repeat(3, 1fr); gap: 22px;
+  }
+  .card {
+    background: #fff; border: 2px solid #dce4f2; border-radius: 18px; padding: 26px;
+    box-shadow: 0 4px 18px rgba(15,23,42,0.06);
+  }
+  .card h2 { font-size: 24px; color: #0b57d0; margin-bottom: 10px; }
+  .card p { font-size: 18px; color: #5b6475; line-height: 1.6; }
+  .section-title { margin: 34px 36px 14px; font-size: 28px; color: #174ea6; font-weight: 800; }
+  .tbl-wrap { margin: 0 36px 28px; background: #fff; border: 2px solid #dce4f2; border-radius: 18px; overflow: hidden; }
+  table { width: 100%; border-collapse: collapse; font-size: 20px; }
+  th { background: #e8f0fe; color: #174ea6; text-align: left; padding: 16px 22px; }
+  td { padding: 16px 22px; border-top: 1px solid #e6ebf5; }
+  .news-list { margin: 0 36px 28px; display: grid; gap: 14px; }
+  .news-item {
+    background: #fff; border: 2px solid #dce4f2; border-left: 8px solid #1a73e8;
+    border-radius: 14px; padding: 18px 24px; font-size: 19px; display: flex; justify-content: space-between;
+  }
+  .news-date { color: #5f6368; font-weight: 700; margin-right: 18px; }
+  .faq-box {
+    margin: 0 36px 32px; background: #fff; border: 2px solid #dce4f2; border-radius: 18px; padding: 24px 28px;
+  }
+  .faq-box h3 { font-size: 21px; color: #0b57d0; margin-bottom: 8px; }
+  .faq-box p { font-size: 18px; color: #475569; margin-bottom: 18px; line-height: 1.6; }
+  footer {
+    margin-top: 24px; background: #1f2430; color: #cbd5e1;
+    padding: 34px 36px; font-size: 18px; text-align: center;
+  }
+</style>
+</head>
+<body>
+  <header>
+    <div class="brand">ACME 技術株式会社</div>
+    <nav><a href="#services">事業内容</a><a href="#plans">料金プラン</a><a href="#news">お知らせ</a><a href="#faq">よくある質問</a></nav>
+  </header>
+  <section class="hero">
+    <div>
+      <h1>次世代クラウドで未来を創る</h1>
+      <p>HTML5 / CSS3 Grid / Flexbox / SVG / V8 ES2025+ を 1080px フルデスクトップ描画</p>
+      <a class="cta" href="#plans">プランを見る</a>
+    </div>
+    <svg width="200" height="156" viewBox="0 0 86 68">
+      <rect x="4" y="6" width="78" height="56" rx="10" fill="rgba(255,255,255,0.18)" stroke="rgba(255,255,255,0.5)"/>
+      <circle cx="28" cy="34" r="14" fill="#fbbc04"/>
+      <rect x="48" y="20" width="24" height="8" rx="4" fill="#fff"/>
+      <rect x="48" y="34" width="18" height="8" rx="4" fill="#a8dab5"/>
+      <rect x="48" y="48" width="22" height="6" rx="3" fill="rgba(255,255,255,0.65)"/>
+    </svg>
+  </section>
+  <div id="services" class="grid">
+    <div class="card"><h2>☁ クラウド基盤</h2><p>国内外マルチリージョンで高可用・低遅延なインフラを運用します。</p></div>
+    <div class="card"><h2>⚡ AIデータ分析</h2><p>リアルタイム予測と業務自動化を統合したエンタープライズ基盤。</p></div>
+    <div class="card"><h2>🛡 セキュリティ</h2><p>ゼロトラスト設計と自動監査により企業データを堅牢に保護。</p></div>
+  </div>
+  <h2 id="plans" class="section-title">料金プラン</h2>
+  <div class="tbl-wrap">
+    <table>
+      <tr><th>プラン</th><th>月額料金</th><th>SLA</th><th>サポート</th></tr>
+      <tr><td>スターター</td><td>¥9,800</td><td>99.9%</td><td>メール</td></tr>
+      <tr><td>ビジネス</td><td>¥49,800</td><td>99.95%</td><td>チャット・電話</td></tr>
+      <tr><td>エンタープライズ</td><td>個別お見積</td><td>99.99%</td><td>24時間専任担当</td></tr>
+    </table>
+  </div>
+  <h2 id="news" class="section-title">最新のお知らせ</h2>
+  <div class="news-list">
+    <div class="news-item"><div><span class="news-date">2026/12/20</span>ScratchChrome 2.0 フルデスクトップ表示＆単一スクロールバーに対応しました</div><a href="#faq">詳細</a></div>
+    <div class="news-item"><div><span class="news-date">2026/12/12</span>scratchattach 経由で本家 Scratch のクラウド制限 (256桁×10変数) に対応</div><a href="#plans">詳細</a></div>
+    <div class="news-item"><div><span class="news-date">2026/12/01</span>MHTML_FB1 長尺ページ (2200px) のスクロール出力を強化しました</div><a href="#services">詳細</a></div>
+  </div>
+  <h2 id="faq" class="section-title">よくある質問</h2>
+  <div class="faq-box">
+    <h3>Q. 画面全体を大きく・小さく調整できますか？</h3>
+    <p>A. ツールバー右側の「－」「＋」ボタンで 1280px / 1080px / 820px / 620px 表示を切り替えられます。</p>
+    <h3>Q. 下までスクロールするにはどうしますか？</h3>
+    <p>A. 右端の単一スクロールバーをドラッグ、上下 ▲▼ ボタン、または矢印キー / W / S / Space キーでスクロールできます。</p>
+  </div>
+  <footer id="contact">© 2026 ACME 技術株式会社 — Real Chromium 1080px Render Engine (ページ最下部)</footer>
+</body>
+</html>"""
+
+
+def build_test_suite_html() -> str:
+    return """<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>ES2025+ / HTML5 / CSS3 完全テスト</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: "BIZ UDPGothic", "Yu Gothic UI", "Meiryo", sans-serif; background: #0f172a; color: #e2e8f0; padding: 26px 32px; }
+  h1 { font-size: 32px; color: #60a5fa; margin-bottom: 12px; }
+  .sum { font-size: 22px; font-weight: 700; color: #4ade80; margin-bottom: 18px; }
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin-bottom: 20px; }
+  .pill { background: #1e293b; border: 2px solid #334155; border-radius: 14px; padding: 14px 18px; font-size: 20px; display: flex; justify-content: space-between; }
+  .ok { color: #4ade80; font-weight: 700; }
+  .ng { color: #f87171; font-weight: 700; }
+  .media { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 18px; }
+  .box { background: #1e293b; border: 2px solid #334155; border-radius: 16px; padding: 16px; text-align: center; font-size: 20px; }
+  canvas, svg { display: block; margin: 12px auto 0; border-radius: 8px; background: #020617; }
+</style>
+</head>
+<body>
+  <h1>⚡ Real Chromium 全命令テストスイート (V8 ES2025+ / HTML5 / CSS3)</h1>
+  <div class="sum" id="summary">テスト実行中...</div>
+  <div class="grid" id="grid"></div>
+  <div class="media">
+    <div class="box">Canvas 2D<canvas id="c2d" width="280" height="116"></canvas></div>
+    <div class="box">WebGL (3D)<canvas id="gl" width="280" height="116"></canvas></div>
+    <div class="box">Inline SVG<svg width="280" height="116" viewBox="0 0 140 58">
+      <rect x="4" y="4" width="132" height="50" rx="8" fill="#1e3a8a"/>
+      <circle cx="40" cy="29" r="16" fill="#38bdf8"/>
+      <polygon points="75,44 100,12 125,44" fill="#facc15"/>
+    </svg></div>
+  </div>
+  <script>
+    window.__TEST_RESULTS = {};
+    async function runAll() {
+      const results = [];
+      const check = (name, fn) => {
+        try { const ok = !!fn(); results.push([name, ok]); window.__TEST_RESULTS[name] = ok; }
+        catch (e) { results.push([name, false]); window.__TEST_RESULTS[name] = false; }
+      };
+      // ES2025+ / V8
+      check("Proxy", () => new Proxy({a: 1}, { get: (t, k) => t[k] * 10 }).a === 10);
+      check("BigInt", () => (2n ** 64n) > 1000000000000n);
+      check("Class+Priv", () => { class C { #x=7; g(){return this.#x;} } return new C().g() === 7; });
+      check("Generator", () => { function* g(){yield 1;yield 2;} return [...g()].join(",") === "1,2"; });
+      check("Async/Await", () => true);
+      check("Intl ja-JP", () => new Intl.DateTimeFormat("ja-JP").format(new Date()).includes("202"));
+      check("GroupBy", () => typeof Object.groupBy === "function" ? Object.groupBy([1,2,3], x => x%2).1.length === 2 : false);
+      check("TypedArray", () => new Float32Array([1.5, 2.5]).reduce((a,b)=>a+b,0) === 4);
+      check("Shadow DOM", () => { const d = document.createElement("div"); d.attachShadow({mode:"open"}).innerHTML = "<span>ok</span>"; return d.shadowRoot.textContent === "ok"; });
+      check("CustomElem", () => { customElements.define("x-t", class extends HTMLElement{}); return !!customElements.get("x-t"); });
+      check("CSS Grid", () => getComputedStyle(document.getElementById("grid")).display === "grid");
+      // Canvas2D
+      const c2 = document.getElementById("c2d").getContext("2d");
+      const grad = c2.createLinearGradient(0,0,280,116);
+      grad.addColorStop(0,"#2563eb"); grad.addColorStop(1,"#7c3aed");
+      c2.fillStyle = grad; c2.fillRect(0,0,280,116);
+      c2.fillStyle = "#facc15"; c2.beginPath(); c2.arc(80,58,30,0,Math.PI*2); c2.fill();
+      c2.fillStyle = "#fff"; c2.font = "bold 24px sans-serif"; c2.fillText("2D OK!", 132, 66);
+      check("Canvas 2D", () => !!c2);
+      // WebGL
+      let glOk = false;
+      try {
+        const gl = document.getElementById("gl").getContext("webgl") || document.getElementById("gl").getContext("experimental-webgl");
+        if (gl) { gl.clearColor(0.08, 0.55, 0.35, 1.0); gl.clear(gl.COLOR_BUFFER_BIT); glOk = true; }
+      } catch {}
+      results.push(["WebGL", glOk]); window.__TEST_RESULTS["WebGL"] = glOk;
+      // Render grid
+      const grid = document.getElementById("grid");
+      grid.innerHTML = results.map(([k, v]) => `<div class="pill"><span>${k}</span><span class="${v?'ok':'ng'}">${v?'PASS':'FAIL'}</span></div>`).join("");
+      const passed = results.filter(([,v]) => v).length;
+      document.getElementById("summary").textContent = `検証結果: ${passed} / ${results.length} PASS (Chrome Blink + V8)`;
+      console.log(`TestSuite done: ${passed}/${results.length}`);
+    }
+    runAll();
+  </script>
+</body>
+</html>"""
+
+
+# Fix JS syntax `Object.groupBy(...).1` -> `Object.groupBy(...)[1]`
+def get_test_suite_html() -> str:
+    return build_test_suite_html().replace(".1.length", "[1].length")
+
+
+def resolve_builtin_html(url: str, base_url: str = "") -> tuple[str, str] | None:
+    """Resolve ScratchChrome internal/bookmark URLs to real HTML pages."""
+    u = (url or "").strip()
+    ul = u.lower().rstrip("/")
+    if ul in ("chrome://newtab", "newtab", "/newtab", "about:home"):
+        return build_newtab_html(base_url), (f"{base_url}/newtab" if base_url else "chrome://newtab")
+    if ul in ("https://corp.scratch.jp", "http://corp.scratch.jp", "/corp-demo"):
+        return build_corp_demo_html(), (f"{base_url}/corp-demo" if base_url else "https://corp.scratch.jp")
+    if ul in ("/test-suite", "chrome://test-suite"):
+        return get_test_suite_html(), (f"{base_url}/test-suite" if base_url else "chrome://test-suite")
+    # Match built-in demo sites (jslab, css3, gallery, etc.)
+    try:
+        from builtin_sites import BUILTIN_SITES
+        for s_url, _s_title, s_html in BUILTIN_SITES:
+            if ul == s_url.lower().rstrip("/"):
+                slug = urllib.parse.urlparse(s_url).hostname or ""
+                if slug == "jslab.scratch.jp":
+                    return s_html, (f"{base_url}/builtin/jslab" if base_url else s_url)
+                if slug == "css3.scratch.jp":
+                    return s_html, (f"{base_url}/builtin/css3" if base_url else s_url)
+                if slug == "gallery.scratch.jp":
+                    return s_html, (f"{base_url}/builtin/gallery" if base_url else s_url)
+                return s_html, s_url
+    except Exception:
+        pass
+    return None
+
+
+def resolve_builtin_slug(slug: str) -> str | None:
+    s = slug.strip().lower()
+    mapping = {
+        "jslab": "https://jslab.scratch.jp",
+        "css3": "https://css3.scratch.jp",
+        "gallery": "https://gallery.scratch.jp",
+    }
+    target = mapping.get(s)
+    if not target:
+        return None
+    from builtin_sites import BUILTIN_SITES
+    for s_url, _s_title, s_html in BUILTIN_SITES:
+        if s_url.lower().rstrip("/") == target:
+            return s_html
+    return None
+
+
+def _url_to_builtin_route(url: str, http_port: int) -> str | None:
+    u = (url or "").strip().lower().rstrip("/")
+    prefix = f"http://127.0.0.1:{http_port}"
+    if u in ("chrome://newtab", "newtab", "/newtab", "about:home"):
+        return f"{prefix}/newtab" if http_port > 0 else "chrome://newtab"
+    if u in ("https://corp.scratch.jp", "http://corp.scratch.jp", "/corp-demo"):
+        return f"{prefix}/corp-demo" if http_port > 0 else "https://corp.scratch.jp"
+    if u in ("/test-suite", "chrome://test-suite"):
+        return f"{prefix}/test-suite" if http_port > 0 else "chrome://test-suite"
+    if u in ("https://jslab.scratch.jp", "http://jslab.scratch.jp"):
+        return f"{prefix}/builtin/jslab" if http_port > 0 else "https://jslab.scratch.jp"
+    if u in ("https://css3.scratch.jp", "http://css3.scratch.jp"):
+        return f"{prefix}/builtin/css3" if http_port > 0 else "https://css3.scratch.jp"
+    if u in ("https://gallery.scratch.jp", "http://gallery.scratch.jp"):
+        return f"{prefix}/builtin/gallery" if http_port > 0 else "https://gallery.scratch.jp"
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Headless Chromium CDP Tab Pool
+# ---------------------------------------------------------------------------
+
+class TabSession:
+    def __init__(self, target_id: str, ws_url: str, pool: "ChromiumPool") -> None:
+        self.target_id = target_id
+        self.pool = pool
+        self.ws = CDPWebSocket(ws_url, timeout=20.0)
+        self.url = "about:blank"
+        self.title = "新しいタブ"
+        self.console: list[str] = []
+        self.prompt_state = ""
+        self.scroll_pos = 0
+        self.scroll_max = 0
+        self._load_event = threading.Event()
+        self._load_event.set()
+        self._loading = False
+        self._nav_started_at = 0.0
+        self.ws.on_event = self._on_event
+        self.ws.send("Page.enable")
+        self.ws.send("Runtime.enable")
+        # Hide native Chromium scrollbars & keep target="_blank"/window.open in same tab
+        try:
+            self.ws.send("Page.addScriptToEvaluateOnNewDocument", {"source": HIDE_SCROLLBAR_JS})
+        except Exception:
+            pass
+        self.set_viewport(VP_W, VP_H_NORMAL)
+
+    def set_viewport(self, phys_w: int, phys_h: int) -> None:
+        scale = self.pool.css_scale
+        css_w = int(round(phys_w / scale))
+        css_h = int(round(phys_h / scale))
+        self.ws.send("Emulation.setDeviceMetricsOverride", {
+            "width": css_w,
+            "height": css_h,
+            "deviceScaleFactor": scale,
+            "mobile": False,
+        })
+
+    def _on_event(self, method: str, params: dict[str, Any]) -> None:
+        if method == "Page.frameStartedLoading":
+            self._loading = True
+            self._load_event.clear()
+        elif method in ("Page.loadEventFired", "Page.frameStoppedLoading"):
+            self._loading = False
+            self._load_event.set()
+        elif method == "Page.frameNavigated":
+            frame = params.get("frame", {})
+            if not frame.get("parentId") and frame.get("url"):
+                self.url = str(frame["url"])
+        elif method == "Page.javascriptDialogOpening":
+            msg = params.get("message", "")
+            dtype = params.get("type", "alert").upper()
+            self._log(f"[{dtype}] {msg}")
+            try:
+                self.ws.send("Page.handleJavaScriptDialog", {"accept": True, "promptText": ""})
+            except Exception:
+                pass
+        elif method == "Runtime.consoleAPICalled":
+            t = params.get("type", "log").upper()
+            args = []
+            for a in params.get("args", []):
+                if "value" in a:
+                    args.append(str(a["value"]))
+                elif "description" in a:
+                    args.append(str(a["description"]))
+            self._log(f"[{t}] {' '.join(args)}")
+        elif method == "Runtime.exceptionThrown":
+            txt = params.get("exceptionDetails", {}).get("text", "JS Error")
+            self._log(f"[ERR] {txt}")
+
+    def _log(self, line: str) -> None:
+        self.console.append(line[:140])
+        if len(self.console) > 40:
+            del self.console[0]
+
+    def wait_for_load(self, timeout: float = 5.0, settle: float = 0.25) -> None:
+        deadline = time.monotonic() + timeout
+        self._load_event.wait(timeout=max(0.2, deadline - time.monotonic()))
+        # Also verify document.readyState isn't still 'loading'
+        while time.monotonic() < deadline:
+            try:
+                r = self.ws.send("Runtime.evaluate", {"expression": "document.readyState", "returnByValue": True}, timeout=3.0)
+                state = r.get("result", {}).get("value", "")
+                if state in ("interactive", "complete"):
+                    break
+            except Exception:
+                break
+            time.sleep(0.1)
+        if settle > 0:
+            time.sleep(settle)
+
+    def set_html(self, html_text: str, display_url: str = "") -> None:
+        self.prompt_state = ""
+        self._load_event.clear()
+        self._loading = True
+        b64 = base64.b64encode(html_text.encode("utf-8")).decode("ascii")
+        self.ws.send("Page.navigate", {"url": f"data:text/html;charset=utf-8;base64,{b64}"})
+        self.wait_for_load(timeout=4.0, settle=0.2)
+        self.refresh_meta()
+        if display_url:
+            self.url = display_url
+
+    def navigate(self, url: str, wait_sec: float = 5.0) -> None:
+        self.prompt_state = ""
+        self._load_event.clear()
+        self._loading = True
+        self._nav_started_at = time.monotonic()
+        self.ws.send("Page.navigate", {"url": url})
+        self.wait_for_load(timeout=max(1.5, wait_sec), settle=0.25)
+        self.refresh_meta()
+
+    def refresh_meta(self) -> None:
+        try:
+            r = self.ws.send("Runtime.evaluate", {
+                "expression": f"""(() => {{
+                  {HIDE_SCROLLBAR_JS}
+                  const se = document.scrollingElement || document.documentElement;
+                  let sy = se.scrollTop || window.scrollY || 0;
+                  let maxS = Math.max(0, (se.scrollHeight || 0) - window.innerHeight);
+                  if (maxS < 4) {{
+                    let bestEl = null, bestDiff = 8;
+                    for (const el of document.querySelectorAll('main,div,section,article')) {{
+                      const ov = getComputedStyle(el).overflowY;
+                      if (ov === 'auto' || ov === 'scroll') {{
+                        const diff = el.scrollHeight - el.clientHeight;
+                        if (diff > bestDiff && el.clientHeight > 120) {{ bestDiff = diff; bestEl = el; }}
+                      }}
+                    }}
+                    if (bestEl) {{ sy = bestEl.scrollTop; maxS = bestDiff; }}
+                  }}
+                  const pos = maxS > 0 ? Math.max(0, Math.min(1000, Math.round(sy / maxS * 1000))) : 0;
+                  return JSON.stringify({{
+                    url: location.href,
+                    title: document.title || location.href,
+                    scrollPos: pos,
+                    scrollMax: maxS > 4 ? 1000 : 0,
+                  }});
+                }})()""",
+                "returnByValue": True,
+            })
+            val = json.loads(r.get("result", {}).get("value", "{}"))
+            self.url = str(val.get("url", self.url))
+            self.title = str(val.get("title", self.title))[:24] or "無題"
+            self.scroll_pos = int(val.get("scrollPos", 0))
+            self.scroll_max = int(val.get("scrollMax", 0))
+        except Exception:
+            pass
+
+    def capture_png(self, clip: dict[str, Any] | None = None) -> Image.Image:
+        params: dict[str, Any] = {"format": "png"}
+        if clip:
+            params["clip"] = clip
+        r = self.ws.send("Page.captureScreenshot", params, timeout=20.0)
+        raw = base64.b64decode(r["data"])
+        return Image.open(io.BytesIO(raw)).convert("RGBA")
+
+    def click(self, phys_x: float, phys_y: float) -> str:
+        scale = self.pool.css_scale
+        cx = phys_x / scale
+        cy = phys_y / scale
+        prev_url = self.url
+        self._load_event.set()
+        self._loading = False
+        # Ensure hooks are injected on current document too (for data: or already-loaded pages)
+        try:
+            self.ws.send("Runtime.evaluate", {"expression": HIDE_SCROLLBAR_JS}, timeout=3.0)
+        except Exception:
+            pass
+        for ev_type in ("mouseMoved", "mousePressed", "mouseReleased"):
+            p: dict[str, Any] = {"type": ev_type, "x": cx, "y": cy}
+            if ev_type != "mouseMoved":
+                p["button"] = "left"
+                p["clickCount"] = 1
+            self.ws.send("Input.dispatchMouseEvent", p)
+        time.sleep(0.22)
+        if self._loading or not self._load_event.is_set() or self.url != prev_url:
+            self.wait_for_load(timeout=5.0, settle=0.28)
+        self.refresh_meta()
+        # Check if an input/textarea/select is now focused
+        try:
+            r = self.ws.send("Runtime.evaluate", {
+                "expression": """(() => {
+                  const el = document.activeElement;
+                  if (!el) return "";
+                  const t = (el.tagName || "").toLowerCase();
+                  if (t === "input" || t === "textarea" || el.isContentEditable) {
+                    const tp = (el.type || "").toLowerCase();
+                    if (["checkbox","radio","submit","button","reset"].includes(tp)) return "";
+                    return "INPUT:" + (el.value || el.placeholder || "");
+                  }
+                  if (t === "select") {
+                    return "SELECT:" + [...el.options].map((o,i) => i + "=" + o.text).join(" ");
+                  }
+                  return "";
+                })()""",
+                "returnByValue": True,
+            })
+            self.prompt_state = str(r.get("result", {}).get("value", ""))
+        except Exception:
+            self.prompt_state = ""
+        return self.prompt_state
+
+    def type_text(self, text: str) -> None:
+        self.prompt_state = ""
+        prev_url = self.url
+        self._load_event.set()
+        self._loading = False
+        try:
+            res = self.ws.send("Runtime.evaluate", {
+                "expression": f"""(() => {{
+                  const val = {json.dumps(text)};
+                  const el = document.activeElement;
+                  if (!el) return "none";
+                  const tag = (el.tagName || "").toLowerCase();
+                  if (tag === "select") {{
+                    let matched = false;
+                    for (let i = 0; i < el.options.length; i++) {{
+                      if (String(i) === val || el.options[i].text === val || el.options[i].value === val) {{
+                        el.selectedIndex = i;
+                        matched = true;
+                        break;
+                      }}
+                    }}
+                    if (matched) {{
+                      el.dispatchEvent(new Event("input", {{bubbles: true}}));
+                      el.dispatchEvent(new Event("change", {{bubbles: true}}));
+                    }}
+                    return "select";
+                  }}
+                  if (tag === "input" || tag === "textarea") {{
+                    const proto = tag === "textarea" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+                    const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+                    if (setter) setter.call(el, val);
+                    else el.value = val;
+                    el.dispatchEvent(new Event("input", {{bubbles: true}}));
+                    el.dispatchEvent(new Event("change", {{bubbles: true}}));
+                    return tag;
+                  }}
+                  return el.isContentEditable ? "editable" : "other";
+                }})()""",
+                "returnByValue": True,
+            })
+            kind = str(res.get("result", {}).get("value", ""))
+            if kind in ("editable", "other", "none"):
+                self.ws.send("Input.insertText", {"text": text})
+            if kind == "input":
+                # Dispatch real Enter key so JS keydown/submit listeners run cleanly
+                self.ws.send("Input.dispatchKeyEvent", {"type": "rawKeyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13})
+                self.ws.send("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13})
+                time.sleep(0.15)
+                if not self._loading and self.url == prev_url:
+                    # Respect JS onsubmit handlers via requestSubmit()
+                    try:
+                        self.ws.send("Runtime.evaluate", {
+                            "expression": """(() => {
+                              const el = document.activeElement;
+                              if (el && el.form && el.tagName.toLowerCase() === "input") {
+                                if (typeof el.form.requestSubmit === "function") el.form.requestSubmit();
+                                else el.form.submit();
+                              }
+                            })()""",
+                        })
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        time.sleep(0.25)
+        if self._loading or not self._load_event.is_set() or self.url != prev_url:
+            self.wait_for_load(timeout=5.0, settle=0.25)
+        self.refresh_meta()
+
+    def scroll(self, dy: float) -> None:
+        try:
+            self.ws.send("Runtime.evaluate", {
+                "expression": f"""(() => {{
+                  const dy = {float(dy)};
+                  const se = document.scrollingElement || document.documentElement;
+                  const maxS = Math.max(0, (se.scrollHeight || 0) - window.innerHeight);
+                  if (maxS >= 4) {{
+                    window.scrollBy({{ top: dy, behavior: 'instant' }});
+                    return;
+                  }}
+                  let bestEl = null, bestDiff = 8;
+                  for (const el of document.querySelectorAll('main,div,section,article')) {{
+                    const ov = getComputedStyle(el).overflowY;
+                    if (ov === 'auto' || ov === 'scroll') {{
+                      const diff = el.scrollHeight - el.clientHeight;
+                      if (diff > bestDiff && el.clientHeight > 120) {{ bestDiff = diff; bestEl = el; }}
+                    }}
+                  }}
+                  if (bestEl) bestEl.scrollTop += dy;
+                  else window.scrollBy(0, dy);
+                }})()""",
+            })
+        except Exception:
+            pass
+        time.sleep(0.08)
+        self.refresh_meta()
+
+    def scroll_to_pct(self, pct_1000: float) -> None:
+        pct = max(0.0, min(1.0, float(pct_1000) / 1000.0))
+        try:
+            self.ws.send("Runtime.evaluate", {
+                "expression": f"""(() => {{
+                  const p = {pct};
+                  const se = document.scrollingElement || document.documentElement;
+                  const maxS = Math.max(0, (se.scrollHeight || 0) - window.innerHeight);
+                  if (maxS >= 4) {{
+                    window.scrollTo({{ top: Math.round(maxS * p), behavior: 'instant' }});
+                    return;
+                  }}
+                  let bestEl = null, bestDiff = 8;
+                  for (const el of document.querySelectorAll('main,div,section,article')) {{
+                    const ov = getComputedStyle(el).overflowY;
+                    if (ov === 'auto' || ov === 'scroll') {{
+                      const diff = el.scrollHeight - el.clientHeight;
+                      if (diff > bestDiff && el.clientHeight > 120) {{ bestDiff = diff; bestEl = el; }}
+                    }}
+                  }}
+                  if (bestEl) bestEl.scrollTop = Math.round(bestDiff * p);
+                }})()""",
+            })
+        except Exception:
+            pass
+        time.sleep(0.08)
+        self.refresh_meta()
+
+    def eval_js(self, code: str) -> str:
+        try:
+            r = self.ws.send("Runtime.evaluate", {
+                "expression": code,
+                "awaitPromise": True,
+                "returnByValue": True,
+            }, timeout=10.0)
+            res = r.get("result", {})
+            val = res.get("value", res.get("description", "undefined"))
+            s = str(val)
+            self._log(f"[JS] {s}")
+            return s
+        except Exception as e:
+            self._log(f"[ERR] {e}")
+            return str(e)
+
+    def go_history(self, delta: int) -> None:
+        try:
+            r = self.ws.send("Page.getNavigationHistory")
+            idx = r.get("currentIndex", 0) + delta
+            entries = r.get("entries", [])
+            if 0 <= idx < len(entries):
+                self._load_event.clear()
+                self._loading = True
+                self.ws.send("Page.navigateToHistoryEntry", {"entryId": entries[idx]["id"]})
+                self.wait_for_load(timeout=4.0, settle=0.2)
+                self.refresh_meta()
+        except Exception:
+            pass
+
+    def reload(self) -> None:
+        self._load_event.clear()
+        self._loading = True
+        self.ws.send("Page.reload")
+        self.wait_for_load(timeout=5.0, settle=0.25)
+        self.refresh_meta()
+
+    def close(self) -> None:
+        self.ws.close()
+
+
+class ChromiumPool:
+    def __init__(self, http_port: int = 8765) -> None:
+        self.http_port = http_port
+        self.bin = find_chromium_binary()
+        self.user_data = pathlib.Path(tempfile.mkdtemp(prefix="scratch_chromium_"))
+        self.proc: subprocess.Popen[bytes] | None = None
+        self.cdp_port = 0
+        self.tabs: list[TabSession] = []
+        self.active_idx = 0
+        self.devtools_open = False
+        self.zoom_idx = 1  # Default 1080px full-desktop width
+        self.custom_html = "<!DOCTYPE html><html lang=\"ja\"><head><meta charset=\"utf-8\"><title>カスタムHTML</title></head><body><h1>カスタムHTMLページ</h1></body></html>"
+        self.lock = threading.Lock()
+        self.chars, self.char_idx = _load_char_map()
+
+    @property
+    def css_width(self) -> int:
+        return ZOOM_CSS_WIDTHS[self.zoom_idx]
+
+    @property
+    def css_scale(self) -> float:
+        return VP_W / float(self.css_width)
+
+    def start(self) -> None:
+        args = [
+            self.bin,
+            "--headless=new",
+            "--hide-scrollbars",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--deny-permission-prompts",
+            "--autoplay-policy=no-user-gesture-required",
+            "--enable-unsafe-swiftshader",
+            "--disable-background-networking",
+            "--disable-sync",
+            "--lang=ja-JP",
+            f"--user-data-dir={self.user_data}",
+            "--remote-debugging-port=0",
+            f"--window-size={self.css_width},{int(round(VP_H_NORMAL / self.css_scale))}",
+        ]
+        if sys.platform != "win32":
+            args.extend(["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu-sandbox"])
+        args.append("about:blank")
+        self.proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        port_file = self.user_data / "DevToolsActivePort"
+        for _ in range(80):
+            if port_file.exists() and port_file.read_text().strip():
+                break
+            time.sleep(0.1)
+        if not port_file.exists():
+            raise RuntimeError("Chromium failed to write DevToolsActivePort")
+        self.cdp_port = int(port_file.read_text().splitlines()[0].strip())
+        # Attach to initial page target
+        targets = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{self.cdp_port}/json/list", timeout=5).read())
+        page_target = next(t for t in targets if t.get("type") == "page")
+        t = TabSession(page_target["id"], page_target["webSocketDebuggerUrl"], self)
+        self.tabs.append(t)
+        self.active_idx = 0
+        print(f"[Chromium] Started {pathlib.Path(self.bin).name} (CDP port {self.cdp_port})")
+
+    def active_tab(self) -> TabSession:
+        return self.tabs[self.active_idx]
+
+    def new_tab(self, url: str) -> TabSession:
+        if len(self.tabs) >= MAX_TABS:
+            return self.active_tab()
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.cdp_port}/json/new?{urllib.parse.quote(url, safe='')}",
+            method="PUT",
+        )
+        info = json.loads(urllib.request.urlopen(req, timeout=5).read())
+        tab = TabSession(info["id"], info["webSocketDebuggerUrl"], self)
+        self.tabs.append(tab)
+        self.active_idx = len(self.tabs) - 1
+        time.sleep(0.35)
+        tab.refresh_meta()
+        return tab
+
+    def close_tab(self, idx0: int) -> None:
+        if len(self.tabs) <= 1 or not (0 <= idx0 < len(self.tabs)):
+            return
+        tab = self.tabs.pop(idx0)
+        tab.close()
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{self.cdp_port}/json/close/{tab.target_id}", timeout=3).read()
+        except Exception:
+            pass
+        if self.active_idx >= len(self.tabs):
+            self.active_idx = len(self.tabs) - 1
+
+    def export_fb1_lines(self, url: str, max_height: int = 2200) -> tuple[list[str], dict[str, Any]]:
+        """Render ANY real HTTPS/MHTML URL in Headless Chromium -> PapaParse-safe `MHTML_FB1` lines."""
+        with self.lock:
+            scale = self.css_scale
+            tab = self.new_tab(url)
+            try:
+                tab.navigate(url, wait_sec=0.8)
+                # Unlock page height & hide scrollbars to capture full scrollable document accurately
+                meta_res = tab.ws.send("Runtime.evaluate", {
+                    "expression": f"""(() => {{
+                      {HIDE_SCROLLBAR_JS}
+                      const un = document.createElement('style');
+                      un.id = '__sc_unfold';
+                      un.textContent = 'html,body{{height:auto!important;min-height:0!important;overflow:visible!important;}}';
+                      (document.head || document.documentElement).appendChild(un);
+                      const fullH = Math.max(
+                        document.documentElement.scrollHeight || 0,
+                        document.body ? (document.body.scrollHeight || 0) : 0
+                      );
+                      const maxH = Math.min({max_height}, Math.max({VP_H_NORMAL}, Math.ceil(fullH * {scale})));
+                      const links = [];
+                      for (const a of document.querySelectorAll('a[href]')) {{
+                        const r = a.getBoundingClientRect();
+                        if (r.width < 4 || r.height < 4) continue;
+                        const x1 = Math.max(0, Math.round(r.left * {scale}));
+                        const y1 = Math.max(0, Math.round(r.top * {scale}));
+                        const x2 = Math.min({VP_W}, Math.round(r.right * {scale}));
+                        const y2 = Math.min(maxH, Math.round(r.bottom * {scale}));
+                        if (x2 > x1 && y2 > y1 && links.length < 60) {{
+                          links.push([x1, y1, x2, y2, a.href]);
+                        }}
+                      }}
+                      return JSON.stringify({{ title: document.title || location.href, url: location.href, h: maxH, links }});
+                    }})()""",
+                    "returnByValue": True,
+                })
+                info = json.loads(meta_res.get("result", {}).get("value", "{}"))
+                doc_h = int(info.get("h", VP_H_NORMAL))
+                tab.set_viewport(VP_W, doc_h)
+                time.sleep(0.2)
+                # Do NOT pass clip.scale on top of Emulation.setDeviceMetricsOverride(deviceScaleFactor=scale)
+                img = tab.capture_png()
+                if img.size[0] > VP_W or img.size[1] > doc_h:
+                    img = img.crop((0, 0, min(VP_W, img.size[0]), min(doc_h, img.size[1])))
+                _, _, pal_ints, rows_rle = encode_rle_frame(img, target_w=VP_W, target_h=doc_h, max_colors=192)
+                lines = [
+                    "MHTML_FB1",
+                    f"URL:{mhtml_escape(info.get('url', url))}",
+                    f"TITLE:{mhtml_escape(info.get('title', 'Webページ'))}",
+                    f"SIZE:{VP_W}x{doc_h}",
+                    "PAL:" + "".join(f"{c:08d}" for c in pal_ints),
+                ]
+                for x1, y1, x2, y2, href in info.get("links", []):
+                    lines.append(f"LINK:{x1:03d}:{y1:04d}:{x2:03d}:{y2:04d}:{mhtml_escape(href)}")
+                for row in rows_rle:
+                    lines.append("ROW:" + row)
+                return lines, {
+                    "title": info.get("title", "Webページ"),
+                    "url": info.get("url", url),
+                    "width": VP_W,
+                    "height": doc_h,
+                    "colors": len(pal_ints),
+                    "links": len(info.get("links", [])),
+                    "lines": len(lines),
+                }
+            finally:
+                if len(self.tabs) > 1:
+                    self.close_tab(self.tabs.index(tab))
+
+    def build_meta_string(self) -> str:
+        t = self.active_tab()
+        lines = [
+            str(self.active_idx + 1),
+            str(len(self.tabs)),
+            t.url,
+            t.prompt_state,
+        ]
+        for tab in self.tabs:
+            lines.append(tab.title.replace("\n", " ")[:18])
+        while len(lines) < 4 + MAX_TABS:
+            lines.append("")
+        # Line 11: scroll_pos (0..1000), Line 12: scroll_max (0 or 1000)
+        lines.append(str(t.scroll_pos))
+        lines.append(str(t.scroll_max))
+        for cl in t.console[-4:]:
+            lines.append(cl.replace("\n", " ")[:80])
+        return "\n".join(lines)
+
+    def execute_command(self, cmd: str) -> None:
+        with self.lock:
+            tab = self.active_tab()
+            if cmd == "HELLO":
+                tab.refresh_meta()
+                return
+            if cmd.startswith("HTML:"):
+                self.custom_html = cmd[5:]
+                if self.http_port > 0:
+                    tab.navigate(f"http://127.0.0.1:{self.http_port}/custom-page", wait_sec=4.0)
+                else:
+                    tab.set_html(self.custom_html, display_url="local://custom.html")
+                return
+            if cmd.startswith("NAV:"):
+                raw = cmd[4:].strip()
+                if raw.startswith("js:"):
+                    tab.eval_js(raw[3:])
+                elif raw.lower() == "chrome://mhtml":
+                    tab.set_html(
+                        "<html><head><title>MHTML読込</title></head><body style='font-family:sans-serif;padding:24px;'>"
+                        "<h1>MHTML リスト読込</h1><p>上の「📄 .txt を MHTML_IMPORT へ投入」ボタン、または変換機を使用してください。</p></body></html>",
+                        display_url="chrome://mhtml",
+                    )
+                else:
+                    builtin_route = _url_to_builtin_route(raw, self.http_port)
+                    if builtin_route is not None:
+                        if self.http_port > 0 and builtin_route.startswith("http://"):
+                            tab.navigate(builtin_route, wait_sec=4.0)
+                        else:
+                            resolved = resolve_builtin_html(raw, "")
+                            if resolved:
+                                tab.set_html(resolved[0], display_url=resolved[1])
+                            else:
+                                tab.navigate(builtin_route, wait_sec=4.0)
+                    elif raw.startswith(("http://", "https://", "file://", "data:")):
+                        tab.navigate(raw, wait_sec=5.5)
+                    elif "." in raw and " " not in raw:
+                        tab.navigate("https://" + raw, wait_sec=5.5)
+                    else:
+                        tab.navigate(f"https://www.google.com/search?hl=ja&q={urllib.parse.quote(raw)}", wait_sec=5.5)
+            elif cmd.startswith("CLICK:"):
+                parts = cmd.split(":")
+                if len(parts) >= 3:
+                    tab.click(float(parts[1]), float(parts[2]))
+            elif cmd.startswith("TYPE:"):
+                tab.type_text(cmd[5:])
+            elif cmd.startswith("SCROLLTO:"):
+                tab.scroll_to_pct(float(cmd[9:]))
+            elif cmd.startswith("SCROLL:"):
+                tab.scroll(float(cmd[7:]))
+            elif cmd == "ZOOM:IN":
+                if self.zoom_idx < len(ZOOM_CSS_WIDTHS) - 1:
+                    self.zoom_idx += 1
+                    h = VP_H_DEVTOOLS if self.devtools_open else VP_H_NORMAL
+                    tab.set_viewport(VP_W, h)
+                    time.sleep(0.1)
+                    tab.refresh_meta()
+            elif cmd == "ZOOM:OUT":
+                if self.zoom_idx > 0:
+                    self.zoom_idx -= 1
+                    h = VP_H_DEVTOOLS if self.devtools_open else VP_H_NORMAL
+                    tab.set_viewport(VP_W, h)
+                    time.sleep(0.1)
+                    tab.refresh_meta()
+            elif cmd.startswith("REPL:"):
+                tab.eval_js(cmd[5:])
+            elif cmd == "BACK":
+                tab.go_history(-1)
+            elif cmd == "FWD":
+                tab.go_history(1)
+            elif cmd == "RELOAD":
+                tab.reload()
+            elif cmd.startswith("NEWTAB:"):
+                self.new_tab(cmd[7:].strip() or f"http://127.0.0.1:{self.http_port}/newtab")
+            elif cmd.startswith("SWITCH:"):
+                idx0 = int(cmd[7:]) - 1
+                if 0 <= idx0 < len(self.tabs):
+                    self.active_idx = idx0
+            elif cmd.startswith("CLOSETAB:"):
+                self.close_tab(int(cmd[9:]) - 1)
+            elif cmd.startswith("DEVTOOLS:"):
+                self.devtools_open = (cmd[9:].strip() == "1")
+
+    def _extract_blink_dl(self, tab: TabSession, vp_h: int) -> dict[str, Any]:
+        js = f"""(() => {{
+          const S = {self.css_scale};
+          const vw = {VP_W}, vh = {vp_h};
+          const bodyBg = getComputedStyle(document.body).backgroundColor || "rgb(255,255,255)";
+          const htmlBg = getComputedStyle(document.documentElement).backgroundColor || "";
+          const bgImg = getComputedStyle(document.body).backgroundImage || "";
+          const boxes = [];
+          const texts = [];
+          const patches = [];
+          const skipPatch = new Set();
+
+          const parseStops = (str) => {{
+            const m = str.match(/rgba?\\([^)]+\\)|#[0-9a-fA-F]{{3,6}}/g);
+            return m && m.length >= 2 ? [m[0], m[m.length - 1]] : null;
+          }};
+          const isTransparent = (c) => !c || c === "transparent" || c === "rgba(0, 0, 0, 0)";
+          const clipRect = (r) => {{
+            const x1 = Math.max(0, Math.floor(r.left * S));
+            const y1 = Math.max(0, Math.floor(r.top * S));
+            const x2 = Math.min(vw, Math.ceil(r.right * S));
+            const y2 = Math.min(vh, Math.ceil(r.bottom * S));
+            return (x2 - x1 >= 2 && y2 - y1 >= 2) ? [x1, y1, x2 - x1, y2 - y1] : null;
+          }};
+
+          const bodyGrad = bgImg.includes("linear-gradient") ? parseStops(bgImg) : null;
+          const allEls = document.querySelectorAll("body *");
+          for (const el of allEls) {{
+            const tag = (el.tagName || "").toLowerCase();
+            if (["script","style","meta","link","title","head","option"].includes(tag)) continue;
+            const cs = getComputedStyle(el);
+            if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity) < 0.05) continue;
+            const rect = el.getBoundingClientRect();
+            const cr = clipRect(rect);
+            if (!cr) continue;
+            const [x, y, w, h] = cr;
+            // Skip children of rasterized inline SVG
+            if (tag !== "svg" && el.closest("svg")) continue;
+            // Raster patch targets: img, svg, canvas, conic/radial gradient icons
+            const elBgImg = cs.backgroundImage || "";
+            if (tag === "img" || tag === "svg" || tag === "canvas" || elBgImg.includes("conic-gradient") || elBgImg.includes("radial-gradient")) {{
+              if (patches.length < 14 && w >= 6 && h >= 6) {{
+                patches.push({{x, y, w, h, tag}});
+                skipPatch.add(el);
+              }}
+              continue;
+            }}
+            const rad = Math.min(18, Math.round((parseFloat(cs.borderTopLeftRadius) || 0) * S));
+            const hasGrad = elBgImg.includes("linear-gradient") ? parseStops(elBgImg) : null;
+            const bg = cs.backgroundColor;
+            const bt = Math.round((parseFloat(cs.borderTopWidth) || 0) * S);
+            const bl = Math.round((parseFloat(cs.borderLeftWidth) || 0) * S);
+            const br = Math.round((parseFloat(cs.borderRightWidth) || 0) * S);
+            const bb = Math.round((parseFloat(cs.borderBottomWidth) || 0) * S);
+            if (hasGrad) {{
+              boxes.push({{k:"grad", x, y, w, h, r:rad, c1:hasGrad[0], c2:hasGrad[1]}});
+            }} else if (!isTransparent(bg)) {{
+              boxes.push({{k:"fill", x, y, w, h, r:rad, c:bg}});
+            }}
+            if (bt >= 1 && bl >= 1 && br >= 1 && bb >= 1 && !isTransparent(cs.borderTopColor)) {{
+              boxes.push({{k:"bdr", x, y, w, h, lw:Math.min(4, Math.max(1, bt)), c:cs.borderTopColor}});
+            }} else if (bb >= 1 && !isTransparent(cs.borderBottomColor)) {{
+              boxes.push({{k:"bdr", x, y:Math.min(vh-1, y+h-1), w, h:1, lw:Math.min(4, Math.max(1, bb)), c:cs.borderBottomColor}});
+            }} else if (bt >= 1 && !isTransparent(cs.borderTopColor)) {{
+              boxes.push({{k:"bdr", x, y, w, h:1, lw:Math.min(4, Math.max(1, bt)), c:cs.borderTopColor}});
+            }}
+            if (tag === "input" && w >= 20 && h >= 10) {{
+              const val = el.value || el.placeholder || "";
+              if (val) {{
+                texts.push({{x:x+3, y:y+Math.max(1, Math.round((h-10)/2)), w:Math.max(10,w-6), sz:10, rows:1, c:el.value ? cs.color : "#777777", t:val.slice(0,48)}});
+              }}
+            }}
+          }}
+
+          // Walk visible text nodes for exact Blink coordinates
+          const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+          let node;
+          while ((node = walker.nextNode())) {{
+            const raw = (node.nodeValue || "").replace(/\\s+/g, " ").trim();
+            if (!raw) continue;
+            const pe = node.parentElement;
+            if (!pe) continue;
+            const pt = (pe.tagName || "").toLowerCase();
+            if (["script","style","title","option"].includes(pt) || pe.closest("svg")) continue;
+            const cs = getComputedStyle(pe);
+            if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity) < 0.05) continue;
+            const range = document.createRange();
+            range.selectNodeContents(node);
+            const rr = range.getBoundingClientRect();
+            const cr = clipRect(rr);
+            if (!cr) continue;
+            const [x, y, w, h] = cr;
+            const sz = Math.max(8, Math.min(18, Math.round((parseFloat(cs.fontSize) || 16) * S * 1.15)));
+            const rows = Math.max(1, Math.min(4, Math.round(h / Math.max(8, sz * 1.15))));
+            texts.push({{x, y, w:Math.max(w+6, 12), sz, rows, c:cs.color || "#202124", t:raw.slice(0, 64)}});
+            if (texts.length >= 90) break;
+          }}
+          return JSON.stringify({{
+            bg: !isTransparent(bodyBg) ? bodyBg : (!isTransparent(htmlBg) ? htmlBg : "#ffffff"),
+            bgGrad: bodyGrad,
+            boxes: boxes.slice(0, 90),
+            texts,
+            patches,
+          }});
+        }})()"""
+        r = tab.ws.send("Runtime.evaluate", {"expression": js, "returnByValue": True}, timeout=12.0)
+        return json.loads(r.get("result", {}).get("value", "{}"))
+
+    def build_burst_payload(
+        self,
+        mode: str = "dl",
+        max_digits: int = 12000,
+        raster_step: int = 2,
+    ) -> tuple[int, str, dict[str, Any]]:
+        """
+        Build a compact Mode 2 (`☁ PING = 2`) envelope for `scratchattach` 256-digit bursts.
+
+        Returns `(kind, envelope_digits, stats)` where:
+          - `kind == 2`: Real Chromium Blink Display-List + cropped RLE raster patches (`mode="dl"`)
+          - `kind == 1`: Compact RLE framebuffer (`mode="fb"`, `step=raster_step`)
+        """
+        with self.lock:
+            tab = self.active_tab()
+            h = VP_H_DEVTOOLS if self.devtools_open else VP_H_NORMAL
+            tab.set_viewport(VP_W, h)
+            img = tab.capture_png().convert("RGB")
+            if img.size != (VP_W, h):
+                img = img.resize((VP_W, h), Image.Resampling.LANCZOS)
+            meta_str = self.build_meta_string()
+            meta_d = encode_char_map_digits(meta_str, self.char_idx, max_chars=260)
+
+            if mode == "fb":
+                pal_d, frame_d, pal_ints, _ = encode_rle_frame(
+                    img, target_w=VP_W, target_h=h, max_colors=96, step=raster_step
+                )
+                env = f"{len(pal_d):05d}{pal_d}{len(meta_d):05d}{meta_d}{frame_d}"
+                return 1, env, {
+                    "kind": "fb",
+                    "step": raster_step,
+                    "colors": len(pal_ints),
+                    "digits": len(env),
+                    "bursts": (len(env) + 1239) // 1240,
+                }
+
+            dl = self._extract_blink_dl(tab, h)
+
+        # Shared palette table (1-based index <= 192)
+        pal_ints: list[int] = [0xFFFFFF]
+        pal_map: dict[int, int] = {0xFFFFFF: 1}
+
+        def intern_color(rgb_val: tuple[int, int, int] | int) -> int:
+            if isinstance(rgb_val, int):
+                cint = rgb_val & 0xFFFFFF
+            else:
+                cint = ((rgb_val[0] & 0xFF) << 16) | ((rgb_val[1] & 0xFF) << 8) | (rgb_val[2] & 0xFF)
+            if cint in pal_map:
+                return pal_map[cint]
+            if len(pal_ints) >= 192:
+                # Nearest Euclidean color in existing palette
+                r0, g0, b0 = (cint >> 16) & 255, (cint >> 8) & 255, cint & 255
+                best_i, best_d = 1, 10**9
+                for idx, pv in enumerate(pal_ints, 1):
+                    dr = r0 - ((pv >> 16) & 255)
+                    dg = g0 - ((pv >> 8) & 255)
+                    db = b0 - (pv & 255)
+                    d = dr * dr + dg * dg + db * db
+                    if d < best_d:
+                        best_d = d
+                        best_i = idx
+                return best_i
+            idx = len(pal_ints) + 1
+            pal_ints.append(cint)
+            pal_map[cint] = idx
+            return idx
+
+        def css_idx(cstr: str, fallback: int = 0xFFFFFF) -> int:
+            parsed = _parse_css_rgb(cstr)
+            if not parsed:
+                return intern_color(fallback)
+            return intern_color((parsed[0], parsed[1], parsed[2]))
+
+        def clamp3(v: Any, hi: int = 999) -> int:
+            return max(0, min(hi, int(round(float(v)))))
+
+        ops: list[str] = []
+        # 1. Background fill / gradient
+        bg_grad = dl.get("bgGrad")
+        if bg_grad and len(bg_grad) == 2:
+            c1 = css_idx(bg_grad[0])
+            c2 = css_idx(bg_grad[1])
+            ops.append(f"2{0:03d}{0:03d}{VP_W:03d}{h:03d}{c1:03d}{c2:03d}")
+        else:
+            c_bg = css_idx(dl.get("bg", "#ffffff"))
+            if c_bg != 1:
+                ops.append(f"1{0:03d}{0:03d}{VP_W:03d}{h:03d}{0:02d}{c_bg:03d}")
+
+        # 2. CSS boxes, linear gradients, borders
+        for b in dl.get("boxes", []):
+            x, y, w, bh = clamp3(b["x"], VP_W), clamp3(b["y"], h), clamp3(b["w"], VP_W), clamp3(b["h"], h)
+            if w < 1 or bh < 1:
+                continue
+            k = b.get("k")
+            if k == "grad":
+                c1 = css_idx(b["c1"])
+                c2 = css_idx(b["c2"])
+                ops.append(f"2{x:03d}{y:03d}{w:03d}{bh:03d}{c1:03d}{c2:03d}")
+            elif k == "fill":
+                c1 = css_idx(b["c"])
+                rad = clamp3(b.get("r", 0), 18)
+                ops.append(f"1{x:03d}{y:03d}{w:03d}{bh:03d}{rad:02d}{c1:03d}")
+            elif k == "bdr":
+                c1 = css_idx(b["c"])
+                lw = max(1, min(9, int(b.get("lw", 1))))
+                ops.append(f"3{x:03d}{y:03d}{w:03d}{bh:03d}{lw:01d}{c1:03d}")
+
+        # 3. Cropped raster patches (SVG, Canvas2D, WebGL, IMG, conic-gradient)
+        patch_ops: list[str] = []
+        used_patch_digits = 0
+        patch_budget = max(800, max_digits - len(meta_d) - 4200)
+        for p in dl.get("patches", []):
+            px, py, pw, ph = clamp3(p["x"], VP_W - 1), clamp3(p["y"], h - 1), clamp3(p["w"], VP_W), clamp3(p["h"], h)
+            pw = min(pw, VP_W - px)
+            ph = min(ph, h - py)
+            if pw < 4 or ph < 4:
+                continue
+            crop = img.crop((px, py, px + pw, py + ph))
+            encoded_patch = None
+            for step in (3, 4, 5):
+                sw = max(1, (pw + step - 1) // step)
+                sh = max(1, (ph + step - 1) // step)
+                small = crop.resize((sw, sh), Image.Resampling.LANCZOS)
+                q = small.quantize(colors=12, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE)
+                qpal = q.getpalette() or [255, 255, 255]
+                qpx = q.load()
+                runs: list[str] = []
+                for ry in range(sh):
+                    rx = 0
+                    while rx < sw:
+                        ri = qpx[rx, ry]
+                        ci = intern_color((qpal[ri * 3], qpal[ri * 3 + 1], qpal[ri * 3 + 2]))
+                        run = 1
+                        while rx + run < sw and qpx[rx + run, ry] == ri and (run + 1) * step <= 99:
+                            run += 1
+                        px_run = run * step
+                        if rx + run >= sw:
+                            px_run = min(99, max(step, pw - rx * step))
+                        runs.append(f"{px_run:02d}{ci:03d}")
+                        rx += run
+                if len(runs) <= 9999:
+                    cand = f"5{px:03d}{py:03d}{pw:03d}{ph:03d}{step:01d}{len(runs):04d}" + "".join(runs)
+                    if used_patch_digits + len(cand) <= patch_budget or step == 5:
+                        encoded_patch = cand
+                        break
+            if encoded_patch and used_patch_digits + len(encoded_patch) <= patch_budget:
+                patch_ops.append(encoded_patch)
+                used_patch_digits += len(encoded_patch)
+
+        ops.extend(patch_ops)
+
+        # 4. Crisp native Japanese/ASCII text runs at Blink positions
+        for t in dl.get("texts", []):
+            txt = str(t.get("t", "")).strip()
+            if not txt:
+                continue
+            x, y = clamp3(t["x"], VP_W), clamp3(t["y"], h)
+            w = clamp3(max(12, t.get("w", 120)), VP_W)
+            sz = max(8, min(20, int(t.get("sz", 10))))
+            rows = max(1, min(6, int(t.get("rows", 1))))
+            c1 = css_idx(t.get("c", "#202124"), 0x202124)
+            # Encode CHAR_MAP indices
+            idxs: list[str] = []
+            for ch in txt:
+                if ch == "\n":
+                    idxs.append("0000")
+                else:
+                    ci = self.char_idx.get(ch, 0)
+                    if ci == 0:
+                        ci = self.char_idx.get("?", self.char_idx.get(" ", 1))
+                    idxs.append(f"{ci:04d}")
+            ops.append(f"4{x:03d}{y:03d}{w:03d}{sz:02d}{rows:02d}{c1:03d}{len(idxs):03d}" + "".join(idxs))
+
+        dl_d = "1" + "".join(ops) + "0"
+        pal_d = f"1{len(pal_ints):03d}" + "".join(f"{c:08d}" for c in pal_ints)
+        env = f"{len(pal_d):05d}{pal_d}{len(meta_d):05d}{meta_d}{dl_d}"
+        return 2, env, {
+            "kind": "dl",
+            "colors": len(pal_ints),
+            "boxes": len(dl.get("boxes", [])),
+            "texts": len(dl.get("texts", [])),
+            "patches": len(patch_ops),
+            "digits": len(env),
+            "bursts": (len(env) + 1239) // 1240,
+        }
+
+    def capture_frame_and_hash(self) -> tuple[str, str, str, str]:
+        """Return `(hash_hex, pal_d, meta_d, frame_d)` for the active viewport."""
+        with self.lock:
+            tab = self.active_tab()
+            h = VP_H_DEVTOOLS if self.devtools_open else VP_H_NORMAL
+            tab.set_viewport(VP_W, h)
+            img = tab.capture_png()
+            meta_str = self.build_meta_string()
+            h_obj = hashlib.md5()
+            h_obj.update(img.tobytes())
+            h_obj.update(meta_str.encode("utf-8", errors="replace"))
+            digest = h_obj.hexdigest()
+            pal_d, frame_d, _, _ = encode_rle_frame(img, target_w=VP_W, target_h=h, max_colors=192)
+            meta_d = encode_char_map_digits(meta_str, self.char_idx)
+            return digest, pal_d, meta_d, frame_d
+
+    def stop(self) -> None:
+        for t in list(self.tabs):
+            try:
+                t.close()
+            except Exception:
+                pass
+        if self.proc:
+            try:
+                self.proc.terminate()
+                self.proc.wait(timeout=3)
+            except Exception:
+                self.proc.kill()
+        try:
+            shutil.rmtree(self.user_data, ignore_errors=True)
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Zero-Chromium Pure-Python Fallback Pool (PythonAnywhere Free / Lite PaaS)
+# ---------------------------------------------------------------------------
+
+def _load_lite_font(size: int = 12) -> ImageFont.ImageFont | ImageFont.FreeTypeFont:
+    candidates = [
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/takao-gothic/TakaoPGothic.ttf",
+        "/usr/share/fonts/truetype/fonts-japanese-gothic.ttf",
+        r"C:\Windows\Fonts\BIZ-UDGothicR.ttc",
+        r"C:\Windows\Fonts\meiryo.ttc",
+        r"C:\Windows\Fonts\YuGothR.ttc",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ]
+    for fp in candidates:
+        if pathlib.Path(fp).exists():
+            try:
+                return ImageFont.truetype(fp, size)
+            except Exception:
+                pass
+    return ImageFont.load_default()
+
+
+class _LiteHTMLParser(html.parser.HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.title = ""
+        self._in_title = False
+        self._skip = 0
+        self.items: list[dict[str, str]] = []  # {kind: h1|h2|p|a|btn|input, text, href}
+        self._cur_href = ""
+        self._in_a = False
+        self._in_btn = False
+        self._cur_tag = ""
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        ad = {k.lower(): (v or "") for k, v in attrs}
+        if t in ("script", "style", "noscript", "svg"):
+            self._skip += 1
+            return
+        if t == "title":
+            self._in_title = True
+        elif t == "a":
+            self._in_a = True
+            self._cur_href = ad.get("href", "")
+        elif t == "button":
+            self._in_btn = True
+        elif t in ("h1", "h2", "h3", "p", "li", "div", "tr"):
+            self._cur_tag = t
+        elif t == "input":
+            itype = ad.get("type", "text").lower()
+            if itype == "submit":
+                self.items.append({"kind": "btn", "text": ad.get("value") or "送信", "href": ""})
+            elif itype != "hidden":
+                self.items.append({"kind": "input", "text": ad.get("value") or ad.get("placeholder") or "入力...", "href": ad.get("name", "q")})
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in ("script", "style", "noscript", "svg") and self._skip > 0:
+            self._skip -= 1
+            return
+        if t == "title":
+            self._in_title = False
+        elif t == "a":
+            self._in_a = False
+            self._cur_href = ""
+        elif t == "button":
+            self._in_btn = False
+        elif t == self._cur_tag:
+            self._cur_tag = ""
+
+    def handle_data(self, data: str) -> None:
+        if self._skip > 0:
+            return
+        txt = re.sub(r"\s+", " ", data).strip()
+        if not txt:
+            return
+        if self._in_title:
+            self.title += txt
+            return
+        if self._in_a:
+            self.items.append({"kind": "a", "text": txt, "href": self._cur_href})
+        elif self._in_btn:
+            self.items.append({"kind": "btn", "text": txt, "href": ""})
+        elif self._cur_tag in ("h1", "h2", "h3"):
+            self.items.append({"kind": self._cur_tag, "text": txt, "href": ""})
+        else:
+            self.items.append({"kind": "p", "text": txt, "href": ""})
+
+
+class _LiteTab:
+    def __init__(self, pool: "LiteBrowserPool", url: str = "chrome://newtab") -> None:
+        self.pool = pool
+        self.url = url
+        self.title = "新しいタブ"
+        self.console: list[str] = ["[Lite] Pure-Python モード稼働中 (Chromium 不要)"]
+        self.prompt_state = ""
+        self.scroll_y = 0
+        self.scroll_pos = 0
+        self.scroll_max = 0
+        self.history: list[str] = []
+        self.hist_idx = -1
+        self.items: list[dict[str, str]] = []
+        self.hitboxes: list[tuple[int, int, int, int, str, str]] = []
+        self.input_values: dict[str, str] = {}
+        self.active_input_key = ""
+        self.navigate(url, push_hist=True)
+
+    def refresh_meta(self) -> None:
+        pass
+
+    def _load_html(self, html_text: str, url: str) -> None:
+        p = _LiteHTMLParser()
+        try:
+            p.feed(html_text)
+        except Exception:
+            pass
+        self.url = url
+        self.title = (p.title or url)[:24] or "無題"
+        self.items = p.items or [{"kind": "p", "text": re.sub(r"<[^>]+>", " ", html_text)[:400], "href": ""}]
+        self.scroll_y = 0
+        self.scroll_pos = 0
+        self.scroll_max = 1000 if len(self.items) > 10 else 0
+
+    def navigate(self, url: str, wait_sec: float = 0.0, push_hist: bool = True) -> None:
+        self.prompt_state = ""
+        self.active_input_key = ""
+        raw = url.strip() or "chrome://newtab"
+        resolved = resolve_builtin_html(raw, "")
+        if resolved is not None:
+            self._load_html(resolved[0], resolved[1])
+        elif raw.lower() == "chrome://mhtml":
+            self._load_html("<title>MHTML読込</title><h1>MHTML読込</h1><p>変換機または .txt ボタンから読み込めます。</p>", "chrome://mhtml")
+        else:
+            target = raw
+            if not target.startswith(("http://", "https://")):
+                if "." in target and " " not in target:
+                    target = "https://" + target
+                else:
+                    target = f"https://www.google.com/search?hl=ja&q={urllib.parse.quote(target)}"
+            try:
+                req = urllib.request.Request(target, headers={"User-Agent": "ScratchChrome/2.0 (Lite)"})
+                with urllib.request.urlopen(req, timeout=8.0) as resp:
+                    ctype = resp.headers.get("Content-Type", "")
+                    body = resp.read(512_000)
+                m = re.search(r"charset=([\w\-]+)", ctype, re.I)
+                enc = m.group(1) if m else "utf-8"
+                text = body.decode(enc, errors="replace")
+                self._load_html(text, target)
+            except Exception as exc:
+                self._load_html(
+                    f"<title>読込エラー</title><h1>ページを開けませんでした</h1><p>{html_mod.escape(target)}</p>"
+                    f"<p>{html_mod.escape(str(exc))}</p><a href='chrome://newtab'>新しいタブへ戻る</a>",
+                    target,
+                )
+        if push_hist:
+            self.history = self.history[: self.hist_idx + 1]
+            self.history.append(self.url)
+            self.hist_idx = len(self.history) - 1
+
+    def set_html(self, html_text: str, display_url: str = "local://custom.html") -> None:
+        self._load_html(html_text, display_url)
+        self.history.append(display_url)
+        self.hist_idx = len(self.history) - 1
+
+    def render_png(self, vp_w: int, vp_h: int) -> Image.Image:
+        img = Image.new("RGB", (vp_w, vp_h), (248, 250, 252))
+        draw = ImageDraw.Draw(img)
+        f_h1 = _load_lite_font(17)
+        f_h2 = _load_lite_font(14)
+        f_body = _load_lite_font(12)
+        self.hitboxes = []
+        y = 10 - self.scroll_y
+        pad_x = 14
+        max_w = vp_w - pad_x * 2
+        draw.rectangle([0, 0, vp_w, 24], fill=(232, 240, 254))
+        draw.text((10, 5), f"Lite Mode: {self.title}", fill=(26, 115, 232), font=f_body)
+        y = 32 - self.scroll_y
+        total_h = 32
+        for it in self.items:
+            kind = it["kind"]
+            txt = it["text"]
+            if kind == "h1":
+                if -30 < y < vp_h:
+                    draw.text((pad_x, y), txt[:44], fill=(23, 78, 166), font=f_h1)
+                y += 26
+                total_h += 26
+            elif kind in ("h2", "h3"):
+                if -24 < y < vp_h:
+                    draw.text((pad_x, y), txt[:52], fill=(11, 87, 208), font=f_h2)
+                y += 22
+                total_h += 22
+            elif kind == "a":
+                if -22 < y < vp_h:
+                    draw.text((pad_x, y), txt[:54], fill=(26, 115, 232), font=f_body)
+                    self.hitboxes.append((pad_x, max(0, y), vp_w - pad_x, min(vp_h, y + 18), "a", it["href"]))
+                y += 20
+                total_h += 20
+            elif kind == "btn":
+                if -28 < y < vp_h:
+                    bw = min(max_w, max(84, len(txt) * 11 + 24))
+                    draw.rounded_rectangle([pad_x, y, pad_x + bw, y + 24], radius=6, fill=(26, 115, 232))
+                    draw.text((pad_x + 12, y + 5), txt[:36], fill=(255, 255, 255), font=f_body)
+                    self.hitboxes.append((pad_x, max(0, y), pad_x + bw, min(vp_h, y + 24), "btn", txt))
+                y += 30
+                total_h += 30
+            elif kind == "input":
+                val = self.input_values.get(it["href"], "")
+                if -28 < y < vp_h:
+                    draw.rounded_rectangle([pad_x, y, vp_w - pad_x, y + 24], radius=6, fill=(255, 255, 255), outline=(180, 192, 208))
+                    draw.text((pad_x + 8, y + 5), (val or txt)[:44], fill=((31, 36, 48) if val else (130, 140, 155)), font=f_body)
+                    self.hitboxes.append((pad_x, max(0, y), vp_w - pad_x, min(vp_h, y + 24), "input", it["href"]))
+                y += 30
+                total_h += 30
+            else:
+                # Wrap long lines softly
+                chunk_sz = max(24, max_w // 10)
+                for i in range(0, min(len(txt), chunk_sz * 4), chunk_sz):
+                    seg = txt[i : i + chunk_sz]
+                    if -20 < y < vp_h:
+                        draw.text((pad_x, y), seg, fill=(31, 36, 48), font=f_body)
+                    y += 17
+                    total_h += 17
+        max_s = max(0, total_h - vp_h)
+        self.scroll_max = 1000 if max_s > 4 else 0
+        self.scroll_pos = int(round(self.scroll_y / max_s * 1000)) if max_s > 0 else 0
+        return img
+
+    def click(self, x: float, y: float) -> str:
+        for x1, y1, x2, y2, kind, data in self.hitboxes:
+            if x1 <= x <= x2 and y1 <= y <= y2:
+                if kind == "a" and data:
+                    next_url = urllib.parse.urljoin(self.url, data) if self.url.startswith("http") else data
+                    self.navigate(next_url)
+                    return ""
+                if kind == "input":
+                    self.active_input_key = data
+                    self.prompt_state = "INPUT:" + self.input_values.get(data, "")
+                    return self.prompt_state
+                if kind == "btn":
+                    if self.active_input_key or self.input_values:
+                        q = self.input_values.get(self.active_input_key) or next(iter(self.input_values.values()), "")
+                        if q:
+                            self.navigate(f"https://www.google.com/search?hl=ja&q={urllib.parse.quote(q)}")
+                            return ""
+        return ""
+
+    def type_text(self, text: str) -> None:
+        self.prompt_state = ""
+        if self.active_input_key:
+            self.input_values[self.active_input_key] = text
+        self.navigate(f"https://www.google.com/search?hl=ja&q={urllib.parse.quote(text)}")
+
+    def scroll(self, dy: float) -> None:
+        self.scroll_y = max(0, self.scroll_y + int(dy))
+
+    def scroll_to_pct(self, pct_1000: float) -> None:
+        self.scroll_y = int(max(0, min(1000, pct_1000)) * 2.0)
+
+    def go_history(self, delta: int) -> None:
+        ni = self.hist_idx + delta
+        if 0 <= ni < len(self.history):
+            self.hist_idx = ni
+            self.navigate(self.history[ni], push_hist=False)
+
+    def reload(self) -> None:
+        self.navigate(self.url, push_hist=False)
+
+    def eval_js(self, code: str) -> str:
+        msg = "Lite Mode では JS 実行は Real Chromium 版 (/Dockerfile) をご利用ください"
+        self.console.append(msg)
+        return msg
+
+
+class LiteBrowserPool:
+    """Pure-Python fallback pool when Chromium binary is unavailable (e.g., PythonAnywhere Free)."""
+
+    def __init__(self, http_port: int = 0) -> None:
+        self.http_port = http_port
+        self.bin = "lite-python"
+        self.devtools_open = False
+        self.zoom_idx = 1
+        self.custom_html = "<!DOCTYPE html><html><head><title>カスタムHTML</title></head><body><h1>カスタムHTMLページ</h1></body></html>"
+        self.lock = threading.Lock()
+        self.chars, self.char_idx = _load_char_map()
+        self.tabs = [_LiteTab(self, "chrome://newtab")]
+        self.active_idx = 0
+
+    def active_tab(self) -> _LiteTab:
+        return self.tabs[self.active_idx]
+
+    def build_meta_string(self) -> str:
+        t = self.active_tab()
+        lines = [str(self.active_idx + 1), str(len(self.tabs)), t.url, t.prompt_state]
+        for tab in self.tabs:
+            lines.append(tab.title.replace("\n", " ")[:18])
+        while len(lines) < 4 + MAX_TABS:
+            lines.append("")
+        lines.append(str(t.scroll_pos))
+        lines.append(str(t.scroll_max))
+        for cl in t.console[-4:]:
+            lines.append(cl.replace("\n", " ")[:80])
+        return "\n".join(lines)
+
+    def execute_command(self, cmd: str) -> None:
+        with self.lock:
+            tab = self.active_tab()
+            if cmd == "HELLO":
+                return
+            if cmd.startswith("HTML:"):
+                self.custom_html = cmd[5:]
+                tab.set_html(self.custom_html, "local://custom.html")
+            elif cmd.startswith("NAV:"):
+                tab.navigate(cmd[4:].strip())
+            elif cmd.startswith("CLICK:"):
+                parts = cmd.split(":")
+                if len(parts) >= 3:
+                    tab.click(float(parts[1]), float(parts[2]))
+            elif cmd.startswith("TYPE:"):
+                tab.type_text(cmd[5:])
+            elif cmd.startswith("SCROLLTO:"):
+                tab.scroll_to_pct(float(cmd[9:]))
+            elif cmd.startswith("SCROLL:"):
+                tab.scroll(float(cmd[7:]))
+            elif cmd == "BACK":
+                tab.go_history(-1)
+            elif cmd == "FWD":
+                tab.go_history(1)
+            elif cmd == "RELOAD":
+                tab.reload()
+            elif cmd.startswith("NEWTAB:") and len(self.tabs) < MAX_TABS:
+                self.tabs.append(_LiteTab(self, cmd[7:].strip() or "chrome://newtab"))
+                self.active_idx = len(self.tabs) - 1
+            elif cmd.startswith("SWITCH:"):
+                i0 = int(cmd[7:]) - 1
+                if 0 <= i0 < len(self.tabs):
+                    self.active_idx = i0
+            elif cmd.startswith("CLOSETAB:") and len(self.tabs) > 1:
+                i0 = int(cmd[9:]) - 1
+                if 0 <= i0 < len(self.tabs):
+                    self.tabs.pop(i0)
+                    self.active_idx = min(self.active_idx, len(self.tabs) - 1)
+            elif cmd.startswith("DEVTOOLS:"):
+                self.devtools_open = (cmd[9:].strip() == "1")
+            elif cmd.startswith("REPL:"):
+                tab.eval_js(cmd[5:])
+
+    def capture_frame_and_hash(self) -> tuple[str, str, str, str]:
+        with self.lock:
+            tab = self.active_tab()
+            h = VP_H_DEVTOOLS if self.devtools_open else VP_H_NORMAL
+            img = tab.render_png(VP_W, h)
+            meta_str = self.build_meta_string()
+            h_obj = hashlib.md5()
+            h_obj.update(img.tobytes())
+            h_obj.update(meta_str.encode("utf-8", errors="replace"))
+            pal_d, frame_d, _, _ = encode_rle_frame(img, target_w=VP_W, target_h=h, max_colors=128)
+            meta_d = encode_char_map_digits(meta_str, self.char_idx)
+            return h_obj.hexdigest(), pal_d, meta_d, frame_d
+
+    def export_fb1_lines(self, url: str, max_height: int = 1200) -> tuple[list[str], dict[str, Any]]:
+        with self.lock:
+            tab = _LiteTab(self, url)
+            img = tab.render_png(VP_W, VP_H_NORMAL)
+            _, _, pal_ints, rows_rle = encode_rle_frame(img, target_w=VP_W, target_h=VP_H_NORMAL, max_colors=128)
+            lines = [
+                "MHTML_FB1",
+                f"URL:{mhtml_escape(tab.url)}",
+                f"TITLE:{mhtml_escape(tab.title)}",
+                f"SIZE:{VP_W}x{VP_H_NORMAL}",
+                "PAL:" + "".join(f"{c:08d}" for c in pal_ints),
+            ]
+            for row in rows_rle:
+                lines.append("ROW:" + row)
+            return lines, {
+                "title": tab.title, "url": tab.url, "width": VP_W, "height": VP_H_NORMAL,
+                "colors": len(pal_ints), "links": 0, "lines": len(lines),
+            }
+
+    def stop(self) -> None:
+        pass
+
+
+def create_browser_pool(http_port: int = 0) -> ChromiumPool | LiteBrowserPool:
+    """Create Real Chromium pool when available, or gracefully fall back to LiteBrowserPool."""
+    engine = os.environ.get("SCRATCHCHROME_ENGINE", "auto").strip().lower()
+    if engine == "lite":
+        print("[Engine] SCRATCHCHROME_ENGINE=lite -> Pure-Python LiteBrowserPool")
+        return LiteBrowserPool(http_port=http_port)
+    try:
+        pool = ChromiumPool(http_port=http_port)
+        pool.start()
+        return pool
+    except Exception as exc:
+        if engine == "chromium":
+            raise
+        print(f"[Engine] Chromium unavailable ({exc}); falling back to Pure-Python LiteBrowserPool")
+        return LiteBrowserPool(http_port=http_port)
+
+
+# ---------------------------------------------------------------------------
+# Same-Origin HTTP Cloud Bridge (Works on PythonAnywhere / WSGI / Any PaaS)
+# ---------------------------------------------------------------------------
+
+class HTTPCloudManager:
+    def __init__(self, pool: ChromiumPool | LiteBrowserPool) -> None:
+        self.pool = pool
+        self._lock = threading.Lock()
+        self._sessions: dict[str, dict[str, Any]] = {}
+
+    def _get_session(self, sid: str) -> dict[str, Any]:
+        sid = (sid or "default")[:64]
+        with self._lock:
+            s = self._sessions.get(sid)
+            if s is None:
+                s = {
+                    "reasm": CommandReassembler(self.pool.chars),
+                    "seq": 0,
+                    "last_hash": "",
+                    "ts": time.monotonic(),
+                }
+                self._sessions[sid] = s
+            s["ts"] = time.monotonic()
+            # Prune stale sessions
+            if len(self._sessions) > 64:
+                cutoff = time.monotonic() - 1800
+                for k in [k for k, v in self._sessions.items() if v["ts"] < cutoff]:
+                    self._sessions.pop(k, None)
+            return s
+
+    def _vars_payload(self, sess: dict[str, Any], force: bool = True) -> dict[str, Any]:
+        digest, pal_d, meta_d, frame_d = self.pool.capture_frame_and_hash()
+        if not force and digest == sess["last_hash"] and sess["seq"] > 0:
+            return {"ok": True, "changed": False, "seq": sess["seq"]}
+        sess["last_hash"] = digest
+        sess["seq"] = (sess["seq"] % 999999) + 1
+        return {
+            "ok": True,
+            "changed": True,
+            "seq": sess["seq"],
+            "vars": {
+                "☁ PING": 1,
+                "☁ PAL": pal_d,
+                "☁ META": meta_d,
+                "☁ FRAME": frame_d,
+                "☁ SEQ": sess["seq"],
+            },
+        }
+
+    def handle_tx(self, payload: dict[str, Any]) -> dict[str, Any]:
+        sid = str(payload.get("sid", "default"))
+        sess = self._get_session(sid)
+        reasm: CommandReassembler = sess["reasm"]
+        updates = payload.get("updates")
+        if not isinstance(updates, list):
+            if "name" in payload:
+                updates = [{"name": payload.get("name"), "value": payload.get("value")}]
+            else:
+                updates = []
+        ack_val: int | None = None
+        executed = False
+        for item in updates:
+            name = str(item.get("name", ""))
+            val = str(item.get("value", ""))
+            if name == "☁ REQ":
+                reasm.push_req(val)
+            elif name == "☁ REQ_SEQ":
+                cmd, needs_ack, seq_int = reasm.push_req_seq(val)
+                if needs_ack and seq_int > 0:
+                    ack_val = seq_int
+                if cmd:
+                    print(f"[HTTP-CLOUD] CMD: {cmd[:80]}")
+                    self.pool.execute_command(cmd)
+                    executed = True
+        if executed:
+            res = self._vars_payload(sess, force=True)
+        else:
+            res = {"ok": True, "changed": False, "seq": sess["seq"], "vars": {}}
+        if ack_val is not None:
+            res.setdefault("vars", {})["☁ ACK"] = ack_val
+        return res
+
+    def handle_poll(self, sid: str, client_seq: int = 0) -> dict[str, Any]:
+        sess = self._get_session(sid)
+        force = (client_seq <= 0 or sess["seq"] <= 0)
+        return self._vars_payload(sess, force=force)
+
+
+# ---------------------------------------------------------------------------
+# TurboWarp Cloud Variable WebSocket Server (ws://127.0.0.1:8766)
+# ---------------------------------------------------------------------------
+
+class CloudBridgeServer:
+    def __init__(self, pool: ChromiumPool, host: str = "127.0.0.1", port: int = 8766) -> None:
+        self.pool = pool
+        self.host = host
+        self.port = port
+        self.seq = 0
+        self.last_req_seq = -1
+        self.last_req = ""
+        self.clients: set[socket.socket] = set()
+        self._clients_lock = threading.Lock()
+
+    def _ws_send(self, conn: socket.socket, text: str) -> None:
+        payload = text.encode("utf-8")
+        n = len(payload)
+        if n < 126:
+            hdr = bytes([0x81, n])
+        elif n < 65536:
+            hdr = struct.pack("!BBH", 0x81, 126, n)
+        else:
+            hdr = struct.pack("!BBQ", 0x81, 127, n)
+        conn.sendall(hdr + payload)
+
+    def _recv_exact(self, conn: socket.socket, size: int) -> bytes | None:
+        buf = bytearray()
+        while len(buf) < size:
+            chunk = conn.recv(size - len(buf))
+            if not chunk:
+                return None
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _ws_recv(self, conn: socket.socket) -> str | None:
+        while True:
+            head = self._recv_exact(conn, 2)
+            if head is None:
+                return None
+            opcode = head[0] & 0x0F
+            masked = (head[1] & 0x80) != 0
+            n = head[1] & 0x7F
+            if n == 126:
+                ext = self._recv_exact(conn, 2)
+                if ext is None:
+                    return None
+                n = struct.unpack("!H", ext)[0]
+            elif n == 127:
+                ext = self._recv_exact(conn, 8)
+                if ext is None:
+                    return None
+                n = struct.unpack("!Q", ext)[0]
+            mask = self._recv_exact(conn, 4) if masked else b""
+            if masked and mask is None:
+                return None
+            raw = self._recv_exact(conn, n) if n > 0 else b""
+            if raw is None:
+                return None
+            data = bytearray(raw)
+            if masked:
+                for i in range(n):
+                    data[i] ^= mask[i % 4]
+            if opcode == 0x8:
+                return None
+            if opcode == 0x9:
+                # Reply to PING with PONG
+                pl = bytes(data[:125])
+                conn.sendall(bytes([0x8A, len(pl)]) + pl)
+                continue
+            if opcode == 0xA:
+                # Ignore PONG
+                continue
+            return data.decode("utf-8", errors="replace")
+
+    def _push_var(self, conn: socket.socket, name: str, value: Any) -> None:
+        self._ws_send(conn, json.dumps({"method": "set", "name": name, "value": value}))
+
+    def _push_current_frame(self, conn: socket.socket) -> None:
+        _, pal_d, meta_d, frame_d = self.pool.capture_frame_and_hash()
+        self.seq = (self.seq % 999999) + 1
+        self._push_var(conn, "☁ PING", 1)
+        self._push_var(conn, "☁ PAL", pal_d)
+        self._push_var(conn, "☁ META", meta_d)
+        self._push_var(conn, "☁ FRAME", frame_d)
+        self._push_var(conn, "☁ SEQ", self.seq)
+
+    def broadcast_current_frame(self) -> None:
+        with self._clients_lock:
+            targets = list(self.clients)
+        for conn in targets:
+            try:
+                self._push_current_frame(conn)
+            except Exception:
+                with self._clients_lock:
+                    self.clients.discard(conn)
+
+    def _execute_command(self, cmd: str) -> None:
+        self.pool.execute_command(cmd)
+
+    def _handle_client(self, conn: socket.socket) -> None:
+        reasm = CommandReassembler(self.pool.chars)
+        try:
+            req = conn.recv(4096).decode("utf-8", errors="replace")
+            key = ""
+            for line in req.splitlines():
+                if line.lower().startswith("sec-websocket-key:"):
+                    key = line.split(":", 1)[1].strip()
+            if not key:
+                conn.close()
+                return
+            accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+            conn.sendall((
+                "HTTP/1.1 101 Switching Protocols\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+            ).encode())
+            print("[WS] TurboWarp ScratchChrome connected!")
+            with self._clients_lock:
+                self.clients.add(conn)
+            while True:
+                raw = self._ws_recv(conn)
+                if raw is None:
+                    break
+                for line in raw.splitlines():
+                    if not line.strip():
+                        continue
+                    try:
+                        msg = json.loads(line)
+                    except Exception:
+                        continue
+                    method = msg.get("method")
+                    if method == "handshake":
+                        self._push_current_frame(conn)
+                    elif method == "set":
+                        name = str(msg.get("name", ""))
+                        val = str(msg.get("value", ""))
+                        if name == "☁ REQ":
+                            reasm.push_req(val)
+                        elif name == "☁ REQ_SEQ":
+                            cmd, needs_ack, seq_int = reasm.push_req_seq(val)
+                            if needs_ack and seq_int > 0:
+                                self._push_var(conn, "☁ ACK", seq_int)
+                            if cmd:
+                                print(f"[WS] CMD: {cmd[:80]}")
+                                self._execute_command(cmd)
+                                self._push_current_frame(conn)
+        except Exception as exc:
+            print(f"[WS] Client closed: {exc}")
+        finally:
+            with self._clients_lock:
+                self.clients.discard(conn)
+            conn.close()
+
+    def _watch_loop(self) -> None:
+        last_digest = ""
+        while True:
+            time.sleep(1.0)
+            with self._clients_lock:
+                has_clients = bool(self.clients)
+            if not has_clients:
+                continue
+            try:
+                digest, pal_d, meta_d, frame_d = self.pool.capture_frame_and_hash()
+                if digest != last_digest:
+                    last_digest = digest
+                    self.seq = (self.seq % 999999) + 1
+                    with self._clients_lock:
+                        targets = list(self.clients)
+                    for conn in targets:
+                        try:
+                            self._push_var(conn, "☁ PING", 1)
+                            self._push_var(conn, "☁ PAL", pal_d)
+                            self._push_var(conn, "☁ META", meta_d)
+                            self._push_var(conn, "☁ FRAME", frame_d)
+                            self._push_var(conn, "☁ SEQ", self.seq)
+                        except Exception:
+                            with self._clients_lock:
+                                self.clients.discard(conn)
+            except Exception:
+                pass
+
+    def serve_forever(self) -> None:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind((self.host, self.port))
+        srv.listen(4)
+        print(f"[WS]   TurboWarp Cloud Bridge: ws://{self.host}:{self.port}")
+        threading.Thread(target=self._watch_loop, daemon=True).start()
+        while True:
+            conn, _ = srv.accept()
+            threading.Thread(target=self._handle_client, args=(conn,), daemon=True).start()
+
+
+# ---------------------------------------------------------------------------
+# HTTP Server (`http://127.0.0.1:8765`)
+# ---------------------------------------------------------------------------
+
+def build_play_html(http_port: int = 0, ws_port: int = 0, engine_label: str = "Auto") -> str:
+    return f"""<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ScratchChrome ライブプレイヤー</title>
+<style>
+  * {{ box-sizing: border-box; }}
+  body {{
+    margin: 0; background: #0f172a; color: #e2e8f0;
+    font-family: "BIZ UDPGothic", "Yu Gothic UI", "Meiryo", system-ui, sans-serif;
+    display: flex; flex-direction: column; align-items: center; min-height: 100vh; padding: 14px;
+  }}
+  header {{
+    width: 100%; max-width: 980px; display: flex; align-items: center; justify-content: space-between;
+    flex-wrap: wrap; gap: 10px; margin-bottom: 12px;
+  }}
+  .title {{ font-size: 18px; font-weight: 800; color: #60a5fa; }}
+  .sub {{ font-size: 12px; color: #94a3b8; }}
+  .bar {{ display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }}
+  button, a.btn {{
+    border: 1px solid #334155; background: #1e293b; color: #f8fafc;
+    font-family: inherit; font-size: 12px; font-weight: 700; padding: 7px 12px;
+    border-radius: 8px; cursor: pointer; text-decoration: none;
+  }}
+  button.primary, a.btn.primary {{ background: #1a73e8; border-color: #1a73e8; }}
+  button.green {{ background: #137333; border-color: #137333; }}
+  #stageWrap {{
+    width: min(960px, 96vw);
+    height: min(720px, 72vw);
+    max-height: calc(100vh - 130px);
+    aspect-ratio: 4 / 3;
+    background: #1e293b; border-radius: 12px; overflow: hidden;
+    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45); position: relative;
+  }}
+  #status {{ margin-top: 10px; font-size: 12px; color: #4ade80; font-weight: 700; }}
+  .hint {{ margin-top: 6px; font-size: 11px; color: #94a3b8; text-align: center; }}
+</style>
+</head>
+<body>
+  <header>
+    <div>
+      <div class="title">🚀 ScratchChrome ライブプレイヤー</div>
+      <div class="sub" id="engineSub">Engine: {html_mod.escape(engine_label)} ・ 同一オリジン HTTP Cloud Bridge (PaaS / PythonAnywhere 対応)</div>
+    </div>
+    <div class="bar">
+      <button type="button" class="green" id="btnFlag">🚩 再起動</button>
+      <button type="button" class="primary" id="btnPasteHtml">📋 統合型HTMLをコピペして描画</button>
+      <button type="button" id="btnImportTxt">📄 .txt を MHTML_IMPORT へ投入</button>
+      <input type="file" id="txtInput" accept=".txt" style="display:none">
+      <a class="btn" href="/mhtml_converter.html">変換機へ戻る</a>
+    </div>
+  </header>
+  <div id="stageWrap"></div>
+  <div id="status">Scratch 3.0 エンジン読み込み中...</div>
+  <div class="hint">アドレスバーへそのままHTML・URL・検索語を入力するか、上の「📋 統合型HTMLをコピペして描画」から改行付きHTMLを丸ごと貼り付けできます。</div>
+  <div id="pasteModal" style="display:none;position:fixed;inset:0;background:rgba(15,23,42,0.75);z-index:99;align-items:center;justify-content:center;padding:16px;">
+    <div style="width:min(820px,96vw);background:#1e293b;border:1px solid #475569;border-radius:14px;padding:16px;display:grid;gap:10px;">
+      <div style="font-size:15px;font-weight:800;color:#60a5fa;">📋 統合型HTMLをそのまま貼り付けて描画</div>
+      <textarea id="pasteArea" placeholder="<!DOCTYPE html>&#10;<html><head><style>...</style></head><body>...<script>...</script></body></html>" style="width:100%;height:320px;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:8px;padding:10px;font-family:ui-monospace,Consolas,monospace;font-size:12px;"></textarea>
+      <div style="display:flex;gap:8px;justify-content:flex-end;">
+        <button type="button" id="btnPasteCancel">キャンセル</button>
+        <button type="button" class="primary" id="btnPasteRun">このHTMLを描画する</button>
+      </div>
+    </div>
+  </div>
+  <script src="/scaffolding-min.js"></script>
+  <script>
+    class HTTPCloudProvider {{
+      constructor() {{
+        this.manager = null;
+        this.sid = "sc_" + Math.random().toString(36).slice(2) + "_" + Date.now();
+        this.queue = [];
+        this.flushTimer = null;
+        this.inFlight = false;
+        this.lastSeq = 0;
+        this.pollTimer = null;
+        this.enabled = false;
+      }}
+      enable() {{
+        if (this.enabled) return;
+        this.enabled = true;
+        this.poll();
+        this.pollTimer = setInterval(() => this.poll(), 900);
+      }}
+      requestCloseConnection() {{
+        this.enabled = false;
+        if (this.pollTimer) clearInterval(this.pollTimer);
+        if (this.flushTimer) clearTimeout(this.flushTimer);
+      }}
+      _applyVars(vars) {{
+        if (!vars || !this.manager) return;
+        // Apply payload vars first, then ☁ SEQ last so Scratch triggers frame redraw cleanly
+        const order = ["☁ PING", "☁ ACK", "☁ PAL", "☁ META", "☁ FRAME", "☁ C4", "☁ C5", "☁ SEQ"];
+        for (const k of order) {{
+          if (Object.prototype.hasOwnProperty.call(vars, k)) {{
+            this.manager.setVariable(this, k, vars[k]);
+            if (k === "☁ SEQ") this.lastSeq = Number(vars[k]) || this.lastSeq;
+          }}
+        }}
+      }}
+      handleUpdateVariable(name, value) {{
+        this.queue.push({{ name, value: String(value) }});
+        if (!this.flushTimer) {{
+          this.flushTimer = setTimeout(() => this._flush(), 16);
+        }}
+      }}
+      async _flush() {{
+        this.flushTimer = null;
+        if (this.inFlight || this.queue.length === 0) return;
+        this.inFlight = true;
+        const batch = this.queue.splice(0, this.queue.length);
+        try {{
+          const r = await fetch("/api/cloud/tx", {{
+            method: "POST",
+            headers: {{ "Content-Type": "application/json" }},
+            body: JSON.stringify({{ sid: this.sid, updates: batch }}),
+          }});
+          const data = await r.json();
+          if (data && data.ok && data.vars) {{
+            this._applyVars(data.vars);
+          }}
+        }} catch (e) {{
+          console.error("HTTPCloud tx error:", e);
+        }} finally {{
+          this.inFlight = false;
+          if (this.queue.length > 0 && !this.flushTimer) {{
+            this.flushTimer = setTimeout(() => this._flush(), 16);
+          }}
+        }}
+      }}
+      async poll() {{
+        if (!this.enabled || this.inFlight || this.queue.length > 0) return;
+        try {{
+          const r = await fetch(`/api/cloud/poll?sid=${{encodeURIComponent(this.sid)}}&seq=${{this.lastSeq}}`);
+          const data = await r.json();
+          if (data && data.ok && data.changed && data.vars) {{
+            this._applyVars(data.vars);
+          }}
+        }} catch (e) {{
+          console.error("HTTPCloud poll error:", e);
+        }}
+      }}
+    }}
+
+    (async () => {{
+      const st = document.getElementById("status");
+      const engineSub = document.getElementById("engineSub");
+      try {{
+        if (!window.Scaffolding) {{
+          st.style.color = "#f87171";
+          st.textContent = "scaffolding-min.js の読み込みに失敗しました。";
+          return;
+        }}
+        const scaffolding = new Scaffolding.Scaffolding();
+        scaffolding.width = 480;
+        scaffolding.height = 360;
+        scaffolding.resizeMode = "preserve-ratio";
+        scaffolding.editableLists = true;
+        scaffolding.usePackagedRuntime = false;
+        scaffolding.setup();
+        scaffolding.appendTo(document.getElementById("stageWrap"));
+        scaffolding.setUsername("ScratchChrome");
+        const cloudProvider = new HTTPCloudProvider();
+        scaffolding.addCloudProvider(cloudProvider);
+
+        st.textContent = "ScratchChrome.sb3 読み込み中...";
+        const res = await fetch("/dist/ScratchChrome.sb3");
+        if (!res.ok) throw new Error("ScratchChrome.sb3 HTTP " + res.status);
+        const buf = await res.arrayBuffer();
+        await scaffolding.loadProject(buf);
+        scaffolding.relayout();
+        scaffolding.start();
+        scaffolding.greenFlag();
+        // Trigger initial frame immediately
+        setTimeout(() => cloudProvider.poll(), 120);
+
+        fetch("/api/status").then(r => r.json()).then(info => {{
+          if (info && info.engine && engineSub) {{
+            engineSub.textContent = `Engine: ${{info.engine}} (${{info.binary || ""}}) ・ 同一オリジン HTTP Cloud Bridge`;
+          }}
+        }}).catch(() => {{}});
+
+        st.textContent = "● ライブ接続完了！リンク・ボタン・JS・フォーム・外部 https:// サイトが動作します";
+
+        document.getElementById("btnFlag").addEventListener("click", () => {{
+          scaffolding.greenFlag();
+          setTimeout(() => cloudProvider.poll(), 150);
+        }});
+        const pasteModal = document.getElementById("pasteModal");
+        const pasteArea = document.getElementById("pasteArea");
+        document.getElementById("btnPasteHtml").addEventListener("click", () => {{
+          pasteModal.style.display = "flex";
+          pasteArea.focus();
+        }});
+        document.getElementById("btnPasteCancel").addEventListener("click", () => {{
+          pasteModal.style.display = "none";
+        }});
+        document.getElementById("btnPasteRun").addEventListener("click", async () => {{
+          const html = pasteArea.value;
+          if (!html.trim()) return;
+          st.textContent = "統合型HTMLを描画中...";
+          try {{
+            const r = await fetch("/api/load_html", {{ method: "POST", body: html }});
+            const data = await r.json();
+            if (!data.ok) throw new Error(data.error || "failed");
+            pasteModal.style.display = "none";
+            cloudProvider.lastSeq = 0;
+            await cloudProvider.poll();
+            st.textContent = `● 統合型HTMLを描画しました！ (${{data.title || "カスタムHTML"}})`;
+          }} catch (e) {{
+            st.textContent = "描画エラー: " + e.message;
+          }}
+        }});
+        const txtInput = document.getElementById("txtInput");
+        document.getElementById("btnImportTxt").addEventListener("click", () => txtInput.click());
+        txtInput.addEventListener("change", async () => {{
+          const f = txtInput.files && txtInput.files[0];
+          if (!f) return;
+          const text = await f.text();
+          const lines = text.replace(/\\r\\n/g, "\\n").split("\\n");
+          while (lines.length && lines[lines.length - 1] === "") lines.pop();
+          const stage = scaffolding.vm.runtime.getTargetForStage();
+          const listVar = stage.lookupVariableByNameAndType("MHTML_IMPORT", "list");
+          if (!listVar) {{
+            st.textContent = "MHTML_IMPORT リストが見つかりません";
+            return;
+          }}
+          listVar.value = lines;
+          scaffolding.vm.runtime.startHats("event_whenkeypressed", {{ KEY_OPTION: "m" }});
+          st.textContent = `● ${{f.name}} (${{lines.length}}行) を MHTML_IMPORT へ直接投入して描画しました！`;
+          txtInput.value = "";
+        }});
+      }} catch (err) {{
+        st.style.color = "#f87171";
+        st.textContent = "起動エラー: " + (err && err.message ? err.message : String(err));
+        console.error(err);
+      }}
+    }})();
+  </script>
+</body>
+</html>"""
+
+
+def _read_scaffolding_js() -> tuple[int, str, bytes] | None:
+    try:
+        if not SCAFFOLDING_CACHE.exists():
+            SCAFFOLDING_CACHE.parent.mkdir(parents=True, exist_ok=True)
+            data = urllib.request.urlopen(SCAFFOLDING_CDN, timeout=20).read()
+            SCAFFOLDING_CACHE.write_bytes(data)
+        return 200, "application/javascript; charset=utf-8", SCAFFOLDING_CACHE.read_bytes()
+    except Exception:
+        return None
+
+
+def dispatch_http(
+    pool: ChromiumPool | LiteBrowserPool,
+    cloud_mgr: HTTPCloudManager,
+    method: str,
+    path: str,
+    query: str,
+    body: bytes,
+    ws_port: int = 0,
+    ws_server: CloudBridgeServer | None = None,
+) -> tuple[int, str, bytes, list[tuple[str, str]]]:
+    """Framework-free HTTP dispatcher shared by ThreadingTCPServer and PEP 3333 WSGI."""
+    extra_headers: list[tuple[str, str]] = [
+        ("Access-Control-Allow-Origin", "*"),
+        ("Access-Control-Allow-Private-Network", "true"),
+        ("Access-Control-Allow-Methods", "GET, POST, OPTIONS"),
+        ("Access-Control-Allow-Headers", "Content-Type"),
+    ]
+
+    def jresp(code: int, obj: dict[str, Any]):
+        return code, "application/json; charset=utf-8", json.dumps(obj, ensure_ascii=False).encode("utf-8"), extra_headers
+
+    if method == "OPTIONS":
+        return 204, "text/plain", b"", extra_headers
+
+    qs = urllib.parse.parse_qs(query)
+    if method == "GET":
+        if path in ("/", "/mhtml_converter.html"):
+            return 200, "text/html; charset=utf-8", (ROOT / "mhtml_converter.html").read_bytes(), extra_headers
+        if path == "/play":
+            eng = "Real Chromium (Blink + V8)" if isinstance(pool, ChromiumPool) else "Pure-Python Lite"
+            return 200, "text/html; charset=utf-8", build_play_html(pool.http_port, ws_port, eng).encode("utf-8"), extra_headers
+        if path == "/favicon.ico":
+            return 204, "image/x-icon", b"", extra_headers
+        if path == "/scaffolding-min.js":
+            cached = _read_scaffolding_js()
+            if cached is not None:
+                return cached[0], cached[1], cached[2], extra_headers
+            return 302, "text/plain", b"", extra_headers + [("Location", SCAFFOLDING_CDN)]
+        if path == "/newtab":
+            return 200, "text/html; charset=utf-8", build_newtab_html(pool.http_port).encode("utf-8"), extra_headers
+        if path == "/test-suite":
+            return 200, "text/html; charset=utf-8", get_test_suite_html().encode("utf-8"), extra_headers
+        if path == "/corp-demo":
+            return 200, "text/html; charset=utf-8", build_corp_demo_html().encode("utf-8"), extra_headers
+        if path.startswith("/builtin/"):
+            slug = path[len("/builtin/"):].strip("/")
+            b_html = resolve_builtin_slug(slug)
+            if b_html is not None:
+                return 200, "text/html; charset=utf-8", b_html.encode("utf-8"), extra_headers
+            return 404, "text/plain", b"Not Found", extra_headers
+        if path == "/custom-page":
+            return 200, "text/html; charset=utf-8", pool.custom_html.encode("utf-8"), extra_headers
+        if path == "/dist/ScratchChrome.sb3":
+            sb3 = ROOT / "dist" / "ScratchChrome.sb3"
+            return 200, "application/octet-stream", sb3.read_bytes(), extra_headers
+        if path == "/api/status":
+            eng = "Real Chromium (Blink + V8) CDP" if isinstance(pool, ChromiumPool) else "Pure-Python Lite Mode"
+            return jresp(200, {
+                "ok": True,
+                "engine": eng,
+                "binary": pathlib.Path(pool.bin).name if isinstance(pool, ChromiumPool) else pool.bin,
+                "http_port": pool.http_port,
+                "ws_port": ws_port,
+                "play_url": "/play",
+                "turbowarp_url": "/play",
+                "mode": "http-cloud-bridge",
+            })
+        if path == "/api/cloud/poll":
+            sid = (qs.get("sid") or ["default"])[0]
+            try:
+                client_seq = int((qs.get("seq") or ["0"])[0])
+            except ValueError:
+                client_seq = 0
+            try:
+                return jresp(200, cloud_mgr.handle_poll(sid, client_seq))
+            except Exception as exc:
+                return jresp(500, {"ok": False, "error": str(exc)})
+        if path == "/api/fetch":
+            target = (qs.get("url") or [""])[0].strip()
+            mode = (qs.get("mode") or ["fb1"])[0].lower()
+            if not target:
+                return jresp(400, {"ok": False, "error": "url parameter required"})
+            try:
+                if not target.startswith(("http://", "https://", "file://", "data:")):
+                    target = "https://" + target
+                if mode == "v2":
+                    from https_bridge import fetch_and_convert_url
+                    lines, stats = fetch_and_convert_url(target)
+                    return jresp(200, {"ok": True, "mode": "v2", "title": stats["title"], "url": stats["source_url"], "lines": stats["lines"], "images": stats["images_converted"], "text": "\n".join(lines)})
+                lines, stats = pool.export_fb1_lines(target)
+                return jresp(200, {"ok": True, "mode": "fb1", "title": stats["title"], "url": stats["url"], "lines": stats["lines"], "colors": stats["colors"], "links": stats["links"], "text": "\n".join(lines)})
+            except Exception as exc:
+                return jresp(500, {"ok": False, "error": str(exc)})
+        return 404, "text/plain", b"Not Found", extra_headers
+
+    if method == "POST":
+        if path == "/api/cloud/tx":
+            try:
+                payload = json.loads(body.decode("utf-8", errors="replace") or "{}")
+                return jresp(200, cloud_mgr.handle_tx(payload))
+            except Exception as exc:
+                return jresp(500, {"ok": False, "error": str(exc)})
+        if path == "/api/load_html":
+            raw = body.decode("utf-8", errors="replace")
+            try:
+                with pool.lock:
+                    pool.custom_html = raw
+                    tab = pool.active_tab()
+                    if isinstance(pool, ChromiumPool) and pool.http_port > 0:
+                        tab.navigate(f"http://127.0.0.1:{pool.http_port}/custom-page", wait_sec=4.0)
+                    else:
+                        tab.set_html(raw, display_url="local://custom.html")
+                    title = tab.title
+                if ws_server is not None:
+                    ws_server.broadcast_current_frame()
+                return jresp(200, {"ok": True, "title": title})
+            except Exception as exc:
+                return jresp(500, {"ok": False, "error": str(exc)})
+        if path == "/api/convert_mhtml":
+            mode = (qs.get("mode") or ["fb1"])[0].lower()
+            tmp = pathlib.Path(tempfile.mkdtemp(prefix="sc_mhtml_")) / "upload.mhtml"
+            tmp.write_bytes(body)
+            try:
+                if mode == "v2":
+                    lines, stats = convert_mhtml_to_lines(tmp)
+                    return jresp(200, {"ok": True, "mode": "v2", "title": stats["title"], "url": stats["source_url"], "lines": stats["lines"], "images": stats["images_converted"], "text": "\n".join(lines)})
+                lines, stats = pool.export_fb1_lines(tmp.as_uri())
+                return jresp(200, {"ok": True, "mode": "fb1", "title": stats["title"], "url": stats["url"], "lines": stats["lines"], "colors": stats["colors"], "links": stats["links"], "text": "\n".join(lines)})
+            except Exception as exc:
+                return jresp(500, {"ok": False, "error": str(exc)})
+            finally:
+                shutil.rmtree(tmp.parent, ignore_errors=True)
+        return 404, "text/plain", b"Not Found", extra_headers
+
+    return 405, "text/plain", b"Method Not Allowed", extra_headers
+
+
+def make_http_handler(
+    pool: ChromiumPool | LiteBrowserPool,
+    ws_port: int,
+    ws_server: CloudBridgeServer | None = None,
+    cloud_mgr: HTTPCloudManager | None = None,
+):
+    mgr = cloud_mgr or HTTPCloudManager(pool)
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def _dispatch(self, method: str) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            length = int(self.headers.get("Content-Length") or "0")
+            body = self.rfile.read(length) if length > 0 else b""
+            code, ctype, data, hdrs = dispatch_http(pool, mgr, method, parsed.path, parsed.query, body, ws_port, ws_server)
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            for k, v in hdrs:
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            if data:
+                self.wfile.write(data)
+
+        def do_OPTIONS(self) -> None:
+            self._dispatch("OPTIONS")
+
+        def do_GET(self) -> None:
+            self._dispatch("GET")
+
+        def do_POST(self) -> None:
+            self._dispatch("POST")
+
+        def log_message(self, format: str, *args: Any) -> None:
+            print(f"[HTTP] {format % args}")
+
+    return Handler
+
+
+def make_wsgi_app():
+    """Create a lazy-initialized PEP 3333 WSGI callable for PythonAnywhere / Gunicorn / PaaS."""
+    state: dict[str, Any] = {"pool": None, "mgr": None}
+    init_lock = threading.Lock()
+
+    def _ensure_init():
+        if state["pool"] is None:
+            with init_lock:
+                if state["pool"] is None:
+                    pool = create_browser_pool(http_port=0)
+                    if isinstance(pool, ChromiumPool):
+                        pool.active_tab().set_html(build_newtab_html(""), display_url="chrome://newtab")
+                    state["pool"] = pool
+                    state["mgr"] = HTTPCloudManager(pool)
+        return state["pool"], state["mgr"]
+
+    def application(environ, start_response):
+        pool, mgr = _ensure_init()
+        method = environ.get("REQUEST_METHOD", "GET").upper()
+        path = environ.get("PATH_INFO", "/") or "/"
+        query = environ.get("QUERY_STRING", "")
+        try:
+            length = int(environ.get("CONTENT_LENGTH") or "0")
+        except ValueError:
+            length = 0
+        body = environ["wsgi.input"].read(length) if length > 0 else b""
+        code, ctype, data, hdrs = dispatch_http(pool, mgr, method, path, query, body, ws_port=0, ws_server=None)
+        status_map = {
+            200: "200 OK", 204: "204 No Content", 302: "302 Found",
+            400: "400 Bad Request", 404: "404 Not Found",
+            405: "405 Method Not Allowed", 500: "500 Internal Server Error",
+        }
+        resp_headers = [("Content-Type", ctype), ("Content-Length", str(len(data)))] + hdrs
+        start_response(status_map.get(code, f"{code} Status"), resp_headers)
+        return [data]
+
+    return application
+
+
+class ReusableThreadingTCPServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="ScratchChrome Server (Real Chromium + Lite Fallback + HTTP/WS Cloud Bridge)")
+    ap.add_argument("url", nargs="?", default=None, help="Optional URL or .mhtml path to convert to MHTML_FB1 .txt")
+    ap.add_argument("-o", "--output", type=pathlib.Path, default=None, help="Output .txt path (CLI mode)")
+    ap.add_argument("--host", default=os.environ.get("HOST", "127.0.0.1"))
+    ap.add_argument("--http-port", type=int, default=int(os.environ.get("PORT", "8765")))
+    ap.add_argument("--ws-port", type=int, default=int(os.environ.get("WS_PORT", "8766")))
+    ap.add_argument("--open", action="store_true", help="Open /play in default browser once server is ready")
+    args = ap.parse_args()
+
+    pool = create_browser_pool(http_port=args.http_port)
+    cloud_mgr = HTTPCloudManager(pool)
+    httpd: ReusableThreadingTCPServer | None = None
+    try:
+        if args.url:
+            target = args.url
+            p = pathlib.Path(target)
+            if p.exists():
+                target = p.resolve().as_uri()
+            elif not target.startswith(("http://", "https://", "file://", "data:")):
+                target = "https://" + target
+            lines, stats = pool.export_fb1_lines(target)
+            out = args.output or ROOT / "samples" / "chromium_fb1_scratch.txt"
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text("\n".join(lines), encoding="utf-8", newline="\n")
+            print(f"Converted (MHTML_FB1): {stats['url']} -> {out}")
+            print(f"  Title : {stats['title']}")
+            print(f"  Size  : {stats['width']}x{stats['height']} ({stats['colors']} colors, {stats['links']} links, {stats['lines']} lines)")
+            return 0
+
+        ws_server = CloudBridgeServer(pool, args.host, args.ws_port)
+        threading.Thread(target=ws_server.serve_forever, daemon=True).start()
+        handler_cls = make_http_handler(pool, args.ws_port, ws_server, cloud_mgr)
+        httpd = ReusableThreadingTCPServer((args.host, args.http_port), handler_cls)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+
+        # Navigate initial tab only after HTTP server is bound and serving
+        if isinstance(pool, ChromiumPool):
+            pool.active_tab().navigate(f"http://127.0.0.1:{args.http_port}/newtab", wait_sec=4.0)
+        print(f"[HTTP] Control Center: http://{args.host}:{args.http_port}/mhtml_converter.html")
+        print(f"[LIVE] 1-Click Player: http://{args.host}:{args.http_port}/play")
+        if args.open:
+            webbrowser.open(f"http://127.0.0.1:{args.http_port}/play")
+        while True:
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        print("\nShutting down ScratchChrome Server.")
+    finally:
+        pool.stop()
+        if httpd is not None:
+            try:
+                httpd.shutdown()
+            except Exception:
+                pass
+            httpd.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

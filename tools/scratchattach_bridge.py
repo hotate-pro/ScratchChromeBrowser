@@ -1,0 +1,746 @@
+#!/usr/bin/env python3
+"""
+ScratchChrome `scratchattach` Live Bridge — Official Scratch (scratch.mit.edu) & TurboWarp Cloud!
+
+Connects Real Headless Chromium (Blink + V8 + WebGL) to `dist/ScratchChrome.sb3`
+through `scratchattach`, strictly honoring Official Scratch cloud constraints:
+  - Max 10 cloud variables (`PING`, `REQ`, `REQ_SEQ`, `ACK`, `SEQ`, `PAL`, `META`, `FRAME`, `C4`, `C5`)
+  - Max 256 digits (0-9 only) per cloud variable update
+  - Safe pacing for `scratch.mit.edu` rate limits (~10 updates/sec)
+
+Supported Backends:
+  1. Official Scratch (`scratch.mit.edu`):
+       py tools/scratchattach_bridge.py --platform scratch --project-id <ID>
+     Reads credentials from environment variables (`SCRATCH_SESSION_ID` + `SCRATCH_USERNAME`,
+     or `SCRATCH_USERNAME` + `SCRATCH_PASSWORD`), optional local `.env` (gitignored),
+     or interactive terminal `getpass.getpass()`. Never logs or stores secrets in chat.
+  2. TurboWarp Public Cloud (no Scratch login required!):
+       py tools/scratchattach_bridge.py --platform turbowarp --project-id <ID>
+
+Render Modes (`--render-mode`):
+  - `dl` (default): Real Chromium Blink Display-List + cropped RLE patches (`<img>`/`<svg>`/`<canvas>`/`WebGL`).
+    Loads a full styled page in ~3-6 bursts (~2-4s on scratch.mit.edu, ~0.2s on TurboWarp).
+  - `fb`: Compact full-viewport RLE bitmap (`--raster-step 2..4`).
+"""
+from __future__ import annotations
+
+import argparse
+import getpass
+import html as html_mod
+import html.parser
+import http.server
+import json
+import os
+import pathlib
+import re
+import socketserver
+import ssl
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+from typing import Any, Callable
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "tools"))
+sys.path.insert(0, str(ROOT / "src"))
+
+from chromium_server import (
+    ChromiumPool,
+    CommandReassembler,
+    _load_char_map,
+    encode_char_map_digits,
+    make_http_handler,
+)
+
+# Exact 5 burst data channel variable names (without "☁ " prefix for scratchattach)
+DATA_CHANNELS = ("PAL", "META", "FRAME", "C4", "C5")
+CHUNK_PAYLOAD_DIGITS = 248  # '1' guard + 248 payload = 249 digits <= 256 hard cap
+BURST_PAYLOAD_DIGITS = CHUNK_PAYLOAD_DIGITS * len(DATA_CHANNELS)  # 1,240 digits/burst
+
+
+def validate_cloud_value(name: str, value: Any) -> str:
+    s = str(value)
+    if not s or len(s) > 256 or not s.isdigit():
+        raise ValueError(
+            f"Official Scratch cloud constraint violated on '{name}': len={len(s)}, isdigit={s.isdigit()}"
+        )
+    return s
+
+
+def normalize_var_name(name: str) -> str:
+    return str(name).removeprefix("☁ ").strip()
+
+
+def load_dotenv(path: pathlib.Path) -> None:
+    if not path.exists():
+        return
+    for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip().strip('"').strip("'")
+        if k and k not in os.environ:
+            os.environ[k] = v
+
+
+class ScratchAttachCloudAdapter:
+    """
+    Wraps a real `scratchattach` cloud connection (`TwCloud` or `ScratchCloud`)
+    and enforces strict 256-digit pure-numeric validation on every `set_var`.
+    """
+
+    def __init__(self, cloud: Any, var_delay: float = 0.08) -> None:
+        self.cloud = cloud
+        self.var_delay = var_delay
+        self._callback: Callable[[str, str], None] | None = None
+        self._events = None
+        self._lock = threading.Lock()
+
+    def set_var(self, name: str, value: Any) -> None:
+        clean = normalize_var_name(name)
+        sval = validate_cloud_value(clean, value)
+        with self._lock:
+            self.cloud.set_var(clean, sval)
+            if self.var_delay > 0:
+                time.sleep(self.var_delay)
+
+    def on_set(self, callback: Callable[[str, str], None]) -> None:
+        self._callback = callback
+        events = self.cloud.events()
+        self._events = events
+
+        @events.event
+        def on_set(activity: Any) -> None:
+            var_name = normalize_var_name(getattr(activity, "var", ""))
+            val = str(getattr(activity, "value", ""))
+            if self._callback:
+                self._callback(var_name, val)
+
+        @events.event
+        def on_ready() -> None:
+            print("[scratchattach] Cloud event listener ready.")
+
+        events.start(thread=True, ignore_exceptions=True)
+
+    def close(self) -> None:
+        if self._events is not None:
+            try:
+                self._events.stop()
+            except Exception:
+                pass
+        if self.cloud is not None:
+            try:
+                self.cloud.disconnect()
+            except Exception:
+                pass
+
+
+def connect_scratchattach_cloud(
+    platform: str,
+    project_id: str,
+    var_delay: float | None = None,
+) -> ScratchAttachCloudAdapter:
+    import scratchattach as sa
+
+    load_dotenv(ROOT / ".env")
+    pid = str(project_id).strip()
+    if not pid.isdigit():
+        raise ValueError(f"project_id must be numeric, got: {pid!r}")
+
+    if platform == "turbowarp":
+        cloud = sa.get_tw_cloud(pid, purpose="ScratchChrome Live Chromium Bridge")
+        delay = 0.03 if var_delay is None else var_delay
+        print(f"[scratchattach] Connected to TurboWarp public cloud (project_id={pid}, delay={delay}s)")
+        return ScratchAttachCloudAdapter(cloud, var_delay=delay)
+
+    if platform == "scratch":
+        session_id = os.environ.get("SCRATCH_SESSION_ID", "").strip()
+        username = os.environ.get("SCRATCH_USERNAME", "").strip()
+        password = os.environ.get("SCRATCH_PASSWORD", "")
+
+        if session_id:
+            session = sa.login_by_id(session_id, username=username or None)
+        elif username and password:
+            session = sa.login(username, password)
+        else:
+            print("\n=== Official Scratch (scratch.mit.edu) ログイン ===")
+            print("※ 認証情報はローカル接続のみに使用し、保存・表示されません。")
+            username = username or input("Scratch ユーザー名 (Scratcher必須): ").strip()
+            mode = input("認証方式 [1] パスワード  [2] scratchsessionsid Cookie (default=1): ").strip() or "1"
+            if mode == "2":
+                session_id = getpass.getpass("scratchsessionsid (入力非表示): ").strip()
+                session = sa.login_by_id(session_id, username=username or None)
+            else:
+                password = getpass.getpass("Scratch パスワード (入力非表示): ")
+                session = sa.login(username, password)
+
+        cloud = session.connect_cloud(pid)
+        delay = 0.12 if var_delay is None else var_delay
+        print(f"[scratchattach] Connected to Official scratch.mit.edu cloud (project_id={pid}, delay={delay}s)")
+        return ScratchAttachCloudAdapter(cloud, var_delay=delay)
+
+    raise ValueError(f"Unknown platform: {platform!r}")
+
+
+class _CompactHTMLParser(html.parser.HTMLParser):
+    """Converts any real-world webpage into clean, compact HTML for Scratch's native engine."""
+
+    def __init__(self, base_url: str, max_chars: int = 2800) -> None:
+        super().__init__(convert_charrefs=True)
+        self.base_url = base_url
+        self.max_chars = max_chars
+        self.title = ""
+        self._in_title = False
+        self._skip = 0
+        self._out: list[str] = []
+        self._out_len = 0
+        self._in_tag_stack: list[str] = []
+        self._in_a = False
+        self._a_href = ""
+        self._a_text: list[str] = []
+        self._emitted_blocks = 0
+        self._in_script = False
+        self._script_buf: list[str] = []
+        self._inline_scripts: list[str] = []
+
+    def _emit(self, piece: str) -> None:
+        if not piece or self._out_len >= self.max_chars:
+            return
+        self._out.append(piece)
+        self._out_len += len(piece)
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        ad = {k.lower(): (v or "") for k, v in attrs}
+        if t == "script":
+            # Keep only small inline scripts (no external src) so Scratch JS engine can execute them!
+            if not ad.get("src", "").strip() and len(self._inline_scripts) < 2:
+                self._in_script = True
+                self._script_buf = []
+            else:
+                self._skip += 1
+            return
+        if t in ("style", "noscript", "svg", "iframe", "head", "nav", "footer"):
+            if t == "head":
+                return
+            self._skip += 1
+            return
+        if self._skip > 0:
+            return
+        if t == "title":
+            self._in_title = True
+        elif t == "a":
+            href = ad.get("href", "").strip()
+            if href and not href.startswith(("javascript:", "mailto:", "#")):
+                abs_href = urllib.parse.urljoin(self.base_url, href)
+                self._in_a = True
+                self._a_href = abs_href
+                self._a_text = []
+        elif t in ("h1", "h2", "h3", "p", "li", "button"):
+            self._in_tag_stack.append(t)
+            if t == "h1":
+                self._emit("<h1>")
+            elif t == "h2":
+                self._emit("<h2>")
+            elif t == "h3":
+                self._emit("<h3>")
+            elif t in ("p", "li"):
+                self._emit("<p>")
+            elif t == "button":
+                oc = ad.get("onclick", "").strip()
+                if oc and len(oc) <= 80:
+                    self._emit(f'<button onclick="{html_mod.escape(oc, quote=True)}">')
+                else:
+                    self._emit("<button>")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t == "script":
+            if self._in_script:
+                code = re.sub(r"\s+", " ", "".join(self._script_buf)).strip()
+                if 0 < len(code) <= 600:
+                    self._inline_scripts.append(code)
+                self._in_script = False
+                self._script_buf = []
+            elif self._skip > 0:
+                self._skip -= 1
+            return
+        if t in ("style", "noscript", "svg", "iframe", "nav", "footer"):
+            if self._skip > 0:
+                self._skip -= 1
+            return
+        if self._skip > 0:
+            return
+        if t == "title":
+            self._in_title = False
+        elif t == "a" and self._in_a:
+            txt = re.sub(r"\s+", " ", "".join(self._a_text)).strip()
+            if txt and self._a_href:
+                self._emit(f'<a href="{html_mod.escape(self._a_href, quote=True)}">{html_mod.escape(txt[:60])}</a>')
+            self._in_a = False
+            self._a_href = ""
+            self._a_text = []
+        elif t in self._in_tag_stack:
+            while self._in_tag_stack:
+                popped = self._in_tag_stack.pop()
+                if popped in ("h1", "h2", "h3", "button"):
+                    self._emit(f"</{popped}>")
+                elif popped in ("p", "li"):
+                    self._emit("</p>")
+                self._emitted_blocks += 1
+                if popped == t:
+                    break
+
+    def handle_data(self, data: str) -> None:
+        if self._in_script:
+            self._script_buf.append(data)
+            return
+        if self._skip > 0:
+            return
+        txt = re.sub(r"\s+", " ", data).strip()
+        if not txt:
+            return
+        if self._in_title:
+            self.title += txt
+            return
+        if self._in_a:
+            self._a_text.append(txt + " ")
+            return
+        if self._in_tag_stack:
+            self._emit(html_mod.escape(txt[:160]))
+        elif self._emitted_blocks < 40:
+            self._emit(f"<p>{html_mod.escape(txt[:120])}</p>")
+
+    def build(self) -> tuple[str, str]:
+        title = (self.title or self.base_url).strip()[:32]
+        body = "".join(self._out)
+        if not body:
+            body = "<p>表示できるテキストがありませんでした。</p>"
+        scripts_html = "".join(f"<script>{sc}</script>" for sc in self._inline_scripts)
+        html_out = (
+            f"<html><head><title>{html_mod.escape(title)}</title></head>"
+            f"<body>{body}<a href=\"chrome://newtab\">ホームへ戻る</a>{scripts_html}</body></html>"
+        )
+        return title, html_out
+
+
+class _DDGResultParser(html.parser.HTMLParser):
+    """Lightweight parser for DuckDuckGo HTML search results (zero API key needed)."""
+
+    def __init__(self, max_results: int = 6) -> None:
+        super().__init__(convert_charrefs=True)
+        self.max_results = max_results
+        self.results: list[tuple[str, str]] = []
+        self._in_res = False
+        self._href = ""
+        self._buf: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() == "a":
+            ad = {k.lower(): (v or "") for k, v in attrs}
+            cls = ad.get("class", "")
+            if "result__a" in cls:
+                self._in_res = True
+                href = ad.get("href", "")
+                if "uddg=" in href:
+                    qs = urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
+                    if qs.get("uddg"):
+                        href = qs["uddg"][0]
+                self._href = href
+                self._buf = []
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "a" and self._in_res:
+            title = re.sub(r"\s+", " ", "".join(self._buf)).strip()
+            if title and self._href.startswith(("http://", "https://")) and len(self.results) < self.max_results:
+                self.results.append((title[:48], self._href))
+            self._in_res = False
+
+    def handle_data(self, data: str) -> None:
+        if self._in_res:
+            self._buf.append(data)
+
+
+class CompactHTMLFetcher:
+    """
+    Zero-Chromium, pure-stdlib external web fetcher for Scratch-First mode (`CLD_KIND = 3`).
+    Fetches ONLY the raw network bytes Scratch cannot access, trims to compact HTML5,
+    and hands parsing/CSS layout/JS execution/rendering off to Scratch itself!
+    """
+
+    USER_AGENT = "Mozilla/5.0 (compatible; ScratchChrome/2.0; Scratch-First Bridge)"
+
+    def fetch_compact_html(self, query_or_url: str, max_chars: int = 2800) -> tuple[str, str, str]:
+        """Returns `(resolved_url, title, compact_html)`."""
+        raw = (query_or_url or "").strip()
+        if not raw:
+            return "chrome://newtab", "新しいタブ", "<html><head><title>新しいタブ</title></head><body><h1>新しいタブ</h1></body></html>"
+
+        is_url = raw.startswith(("http://", "https://")) or ("." in raw and " " not in raw)
+        try:
+            import certifi
+            ctx = ssl.create_default_context(cafile=certifi.where())
+        except Exception:
+            ctx = ssl.create_default_context()
+
+        if not is_url:
+            search_url = f"https://html.duckduckgo.com/html/?q={urllib.parse.quote(raw)}"
+            try:
+                req = urllib.request.Request(search_url, headers={"User-Agent": self.USER_AGENT})
+                with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
+                    text = resp.read(300_000).decode("utf-8", errors="replace")
+                ddg = _DDGResultParser(max_results=6)
+                ddg.feed(text)
+                cards = []
+                for r_title, r_href in ddg.results:
+                    cards.append(
+                        f'<div style="background:#f8fbff;border:1px solid #d8e0ed;border-radius:6px;padding:6px;margin:4px;">'
+                        f'<a href="{html_mod.escape(r_href, quote=True)}">{html_mod.escape(r_title)}</a>'
+                        f'<p>{html_mod.escape(r_href[:60])}</p></div>'
+                    )
+                if not cards:
+                    cards.append("<p>検索結果が見つかりませんでした。</p>")
+                out_html = (
+                    f"<html><head><title>検索: {html_mod.escape(raw[:18])}</title></head>"
+                    f"<body><h1>検索結果: {html_mod.escape(raw[:24])}</h1>"
+                    f"{''.join(cards)}"
+                    f"<button onclick=\"browser_omni\">別の検索・URL</button></body></html>"
+                )
+                return f"search://{urllib.parse.quote(raw)}", f"検索: {raw[:18]}", out_html[:max_chars]
+            except Exception as exc:
+                err_html = (
+                    f"<html><head><title>検索エラー</title></head>"
+                    f"<body><h1>検索エラー</h1><p>{html_mod.escape(str(exc)[:120])}</p>"
+                    f"<a href=\"chrome://newtab\">新しいタブへ戻る</a></body></html>"
+                )
+                return search_url, "検索エラー", err_html
+
+        url = raw if raw.startswith(("http://", "https://")) else "https://" + raw
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": self.USER_AGENT, "Accept-Language": "ja,en;q=0.8"})
+            with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                raw_bytes = resp.read(400_000)
+                final_url = resp.geturl() or url
+            m = re.search(r"charset=([^\s;]+)", ctype)
+            enc = m.group(1).strip().strip("\"'") if m else "utf-8"
+            html_text = raw_bytes.decode(enc, errors="replace")
+            parser = _CompactHTMLParser(final_url, max_chars=max_chars)
+            parser.feed(html_text)
+            title, compact = parser.build()
+            return final_url, title, compact
+        except Exception as exc:
+            err_html = (
+                f"<html><head><title>取得エラー</title></head>"
+                f"<body><h1>ページを取得できませんでした</h1><p>{html_mod.escape(url[:80])}</p>"
+                f"<p>{html_mod.escape(str(exc)[:120])}</p>"
+                f"<a href=\"chrome://newtab\">新しいタブへ戻る</a></body></html>"
+            )
+            return url, "取得エラー", err_html
+
+    def fetch_raw_text(self, url: str, max_chars: int = 900) -> tuple[int, str]:
+        """Proxy an external JS fetch(url) request and return compact `(status, body_text)`."""
+        target = (url or "").strip()
+        if not target.startswith(("http://", "https://")):
+            target = "https://" + target
+        try:
+            import certifi
+            ctx = ssl.create_default_context(cafile=certifi.where())
+        except Exception:
+            ctx = ssl.create_default_context()
+        try:
+            req = urllib.request.Request(target, headers={"User-Agent": self.USER_AGENT, "Accept-Language": "ja,en;q=0.8"})
+            with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
+                status = getattr(resp, "status", 200)
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                raw = resp.read(200_000)
+            m = re.search(r"charset=([^\s;]+)", ctype)
+            enc = m.group(1).strip().strip("\"'") if m else "utf-8"
+            text = raw.decode(enc, errors="replace")
+            if "html" in ctype:
+                text = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", text, flags=re.S | re.I)
+                text = re.sub(r"<[^>]+>", " ", text)
+            elif "json" in ctype:
+                try:
+                    text = json.dumps(json.loads(text), ensure_ascii=False, separators=(",", ":"))
+                except Exception:
+                    pass
+            text = re.sub(r"\s+", " ", text).strip()
+            return status, text[:max_chars]
+        except Exception as exc:
+            return 0, f"ERROR: {exc}"[:max_chars]
+
+
+def start_healthcheck_server(port: int, info_getter: Callable[[], dict[str, Any]]) -> socketserver.ThreadingTCPServer:
+    """Tiny stdlib HTTP healthcheck server so PaaS (belmo.io / Render) sees the service alive."""
+
+    class HealthHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            payload = json.dumps(info_getter(), ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    class ReuseServer(socketserver.ThreadingTCPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    srv = ReuseServer(("0.0.0.0", port), HealthHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    print(f"[health] HTTP healthcheck listening on 0.0.0.0:{port}/health")
+    return srv
+
+
+class ScratchAttachBridge:
+    """
+    Drives ScratchChrome over any 256-digit-safe `ScratchAttachCloudAdapter`.
+
+    Render Modes:
+      - `dom` (default, Scratch-First!): Server ONLY fetches external HTTP/HTTPS HTML
+        (zero Chromium, < 40 MB RAM!) and streams compact HTML via `CLD_KIND = 3`.
+        Scratch itself runs HTML5 parsing, CSS3 layout, JS, buttons, tabs & scrolling!
+      - `dl` / `fb`: Optional Headless Chromium Blink Display-List / RLE bitmap streaming.
+    """
+
+    def __init__(
+        self,
+        pool: ChromiumPool | None,
+        transport: Any,
+        render_mode: str = "dom",
+        raster_step: int = 2,
+        ack_timeout: float = 1.5,
+        max_dom_chars: int = 2800,
+    ) -> None:
+        self.pool = pool
+        self.transport = transport
+        self.render_mode = render_mode
+        self.raster_step = raster_step
+        self.ack_timeout = ack_timeout
+        self.max_dom_chars = max_dom_chars
+        if pool is not None:
+            self.chars = pool.chars
+            self.char_idx = pool.char_idx
+        else:
+            self.chars, self.char_idx = _load_char_map()
+        self.fetcher = CompactHTMLFetcher()
+        self.reasm = CommandReassembler(self.chars)
+        self.frame_id = 0
+        self._ack_val = -1
+        self._ack_event = threading.Event()
+        self._cmd_lock = threading.Lock()
+        self._send_lock = threading.Lock()
+
+    def start(self, push_initial: bool = True) -> None:
+        self.transport.on_set(self._handle_var_update)
+        self.transport.set_var("PING", "2")
+        if push_initial and self.render_mode != "dom":
+            self.push_current_view()
+
+    def _handle_var_update(self, name: str, value: str) -> None:
+        clean = normalize_var_name(name)
+        sval = str(value).strip()
+        if clean == "ACK":
+            try:
+                self._ack_val = int(float(sval))
+                self._ack_event.set()
+            except ValueError:
+                pass
+        elif clean == "REQ":
+            self.reasm.push_req(sval)
+        elif clean == "REQ_SEQ":
+            cmd, needs_ack, seq_int = self.reasm.push_req_seq(sval)
+            if needs_ack and seq_int > 0:
+                self.transport.set_var("ACK", str(seq_int))
+            if cmd:
+                threading.Thread(target=self._run_cmd_and_push, args=(cmd,), daemon=True).start()
+
+    def _send_envelope(self, kind: int, env_digits: str, label: str = "") -> dict[str, Any]:
+        chunks = [env_digits[i : i + BURST_PAYLOAD_DIGITS] for i in range(0, len(env_digits), BURST_PAYLOAD_DIGITS)]
+        if not chunks:
+            chunks = [""]
+        if len(chunks) > 99:
+            chunks = chunks[:99]
+        total_bursts = len(chunks)
+
+        with self._send_lock:
+            self.frame_id = (self.frame_id % 899) + 1
+            for bidx, burst_payload in enumerate(chunks, 1):
+                seq = self.frame_id * 100000 + kind * 10000 + bidx * 100 + total_bursts
+                for ci, ch_name in enumerate(DATA_CHANNELS):
+                    start = ci * CHUNK_PAYLOAD_DIGITS
+                    part = burst_payload[start : start + CHUNK_PAYLOAD_DIGITS]
+                    self.transport.set_var(ch_name, "1" + part)
+                self._ack_event.clear()
+                self.transport.set_var("SEQ", str(seq))
+                if bidx < total_bursts:
+                    deadline = time.monotonic() + self.ack_timeout
+                    while self._ack_val != seq and time.monotonic() < deadline:
+                        self._ack_event.wait(timeout=min(0.05, max(0.0, deadline - time.monotonic())))
+                        self._ack_event.clear()
+
+        stats = {"kind": kind, "digits": len(env_digits), "bursts": total_bursts, "label": label}
+        print(f"[scratchattach] Sent frame #{self.frame_id} (kind={kind}, {len(env_digits):,} digits, {total_bursts} bursts) {label}")
+        return stats
+
+    def build_dom_envelope(self, url: str, title: str, compact_html: str) -> tuple[int, str]:
+        meta_lines = [
+            "1",
+            "1",
+            url[:120],
+            "",
+            title[:18],
+            "", "", "", "", "",
+            "0",
+            "0",
+            f"Scratch描画: {title[:30]}",
+        ]
+        meta_d = encode_char_map_digits("\n".join(meta_lines), self.char_idx, max_chars=260)
+        pal_d = "1000"
+        body_d = encode_char_map_digits(compact_html, self.char_idx, max_chars=self.max_dom_chars)
+        env = f"{len(pal_d):05d}{pal_d}{len(meta_d):05d}{meta_d}{body_d}"
+        return 3, env
+
+    def push_dom_url(self, query_or_url: str) -> dict[str, Any]:
+        final_url, title, compact_html = self.fetcher.fetch_compact_html(query_or_url, max_chars=self.max_dom_chars)
+        kind, env = self.build_dom_envelope(final_url, title, compact_html)
+        stats = self._send_envelope(kind, env, label=f"DOM {title} ({final_url})")
+        stats.update({"url": final_url, "title": title, "html_chars": len(compact_html)})
+        return stats
+
+    def push_fetch_response(self, url: str) -> dict[str, Any]:
+        """Proxy JS `fetch(url)` via `CLD_KIND = 4` without touching tabs/URL in Scratch."""
+        status, body_text = self.fetcher.fetch_raw_text(url, max_chars=900)
+        pal_d = "1000"
+        body_d = encode_char_map_digits(body_text, self.char_idx, max_chars=900)
+        env = f"{len(pal_d):05d}{pal_d}{0:05d}{body_d}"
+        stats = self._send_envelope(4, env, label=f"FETCH HTTP {status} ({url[:48]})")
+        stats.update({"status": status, "url": url, "body": body_text})
+        return stats
+
+    def _run_cmd_and_push(self, cmd: str) -> None:
+        with self._cmd_lock:
+            print(f"[scratchattach] CMD: {cmd[:80]}")
+            if cmd == "HELLO":
+                # Keep Scratch's native local chrome://newtab intact in dom mode!
+                self.transport.set_var("PING", "2")
+                if self.render_mode != "dom" and self.pool is not None:
+                    self.push_current_view()
+                return
+            if cmd.startswith("FETCH:"):
+                # JS external network proxy works in ALL modes!
+                self.push_fetch_response(cmd[6:].strip())
+                return
+            if self.render_mode == "dom":
+                if cmd.startswith("NAV:"):
+                    self.push_dom_url(cmd[4:].strip())
+                return
+            if self.pool is not None:
+                self.pool.execute_command(cmd)
+                self.push_current_view()
+
+    def push_current_view(self, mode_override: str | None = None) -> dict[str, Any]:
+        if self.pool is None:
+            raise RuntimeError("push_current_view requires ChromiumPool (dl/fb mode)")
+        mode = mode_override or self.render_mode
+        kind, env_digits, stats = self.pool.build_burst_payload(
+            mode=mode,
+            raster_step=self.raster_step,
+        )
+        sent = self._send_envelope(kind, env_digits, label=f"{stats['kind']} ({stats['colors']} colors)")
+        stats.update(sent)
+        return stats
+
+
+def main() -> int:
+    load_dotenv(ROOT / ".env")
+    ap = argparse.ArgumentParser(description="ScratchChrome scratchattach Bridge (Scratch-First DOM + Optional Chromium)")
+    ap.add_argument("--platform", choices=("turbowarp", "scratch"), default=os.environ.get("SCRATCH_PLATFORM", "turbowarp"))
+    ap.add_argument("--project-id", default=os.environ.get("SCRATCH_PROJECT_ID", ""), help="Numeric Scratch / TurboWarp project ID")
+    ap.add_argument(
+        "--render-mode",
+        choices=("dom", "dl", "fb"),
+        default=os.environ.get("RENDER_MODE", "dom"),
+        help="dom=Scratch-First raw HTML (zero Chromium, default), dl=Blink Display-List, fb=RLE raster",
+    )
+    ap.add_argument("--max-dom-chars", type=int, default=int(os.environ.get("MAX_DOM_CHARS", "2800")))
+    ap.add_argument("--raster-step", type=int, default=2, help="Pixel step for --render-mode fb (2..4)")
+    ap.add_argument("--var-delay", type=float, default=None, help="Delay seconds between cloud var sets")
+    ap.add_argument("--http-port", type=int, default=8765, help="Internal local HTTP port (dl/fb mode only)")
+    ap.add_argument("--initial-url", default=None, help="Optional initial URL (dl/fb mode only)")
+    args = ap.parse_args()
+
+    if not args.project_id:
+        print("[ERROR] SCRATCH_PROJECT_ID 環境変数または --project-id を指定してください。")
+        return 1
+
+    # Start lightweight healthcheck server automatically when PORT is set (belmo.io / Render)
+    health_srv = None
+    env_port = os.environ.get("PORT", "").strip()
+    if env_port.isdigit():
+        health_srv = start_healthcheck_server(
+            int(env_port),
+            lambda: {
+                "ok": True,
+                "service": "ScratchChrome scratchattach Bridge",
+                "platform": args.platform,
+                "project_id": args.project_id,
+                "render_mode": args.render_mode,
+            },
+        )
+
+    pool: ChromiumPool | None = None
+    httpd = None
+    if args.render_mode in ("dl", "fb"):
+        pool = ChromiumPool(http_port=args.http_port)
+        pool.start()
+        httpd = socketserver.ThreadingTCPServer(("127.0.0.1", args.http_port), make_http_handler(pool, 8766))
+        httpd.allow_reuse_address = True
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        start_url = args.initial_url or f"http://127.0.0.1:{args.http_port}/newtab"
+        pool.active_tab().navigate(start_url, wait_sec=4.0)
+    else:
+        print("[Scratch-First] dom mode enabled: ZERO Chromium (pure Python fetcher, < 40 MB RAM!)")
+
+    adapter = connect_scratchattach_cloud(args.platform, args.project_id, var_delay=args.var_delay)
+    bridge = ScratchAttachBridge(
+        pool,
+        adapter,
+        render_mode=args.render_mode,
+        raster_step=args.raster_step,
+        max_dom_chars=args.max_dom_chars,
+    )
+    try:
+        bridge.start(push_initial=(args.render_mode != "dom"))
+        if args.platform == "turbowarp":
+            print(f"[OPEN] TurboWarp: https://turbowarp.org/{args.project_id}")
+        else:
+            print(f"[OPEN] Scratch  : https://scratch.mit.edu/projects/{args.project_id}/")
+        print("[INFO] Ctrl+C で終了します。")
+        while True:
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        print("\nShutting down scratchattach bridge.")
+    finally:
+        adapter.close()
+        if httpd is not None:
+            httpd.shutdown()
+            httpd.server_close()
+        if health_srv is not None:
+            health_srv.shutdown()
+            health_srv.server_close()
+        if pool is not None:
+            pool.stop()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,53 @@
+From: <Saved by ScratchChrome>
+Subject: MHTML Test
+MIME-Version: 1.0
+Content-Type: multipart/related;
+ boundary="===============5893066888147256135=="
+
+--===============5893066888147256135==
+Content-Type: text/html; charset="utf-8"
+Content-Transfer-Encoding: base64
+MIME-Version: 1.0
+Content-Location: https://example.jp/article.html
+
+PCFET0NUWVBFIGh0bWw+CjxodG1sPgo8aGVhZD4KICA8bWV0YSBjaGFyc2V0PSJ1dGYtOCI+CiAg
+PHRpdGxlPk1IVE1M44OG44K544OI6KiY5LqLIC0g5pel5pys6Kqe44Oa44O844K4PC90aXRsZT4K
+ICA8bGluayByZWw9InN0eWxlc2hlZXQiIGhyZWY9Imh0dHBzOi8vZXhhbXBsZS5qcC9zdHlsZS5j
+c3MiPgogIDxzY3JpcHQ+aWYgKDEgPCAyICYmIDMgPiAxKSB7IGFsZXJ0KCJTSE9VTERfTk9UX0xF
+QUsiKTsgfTwvc2NyaXB0PgogIDwhLS0g44Kz44Oh44Oz44OI5YaFID4g44OG44K544OIIC0tPgo8
+L2hlYWQ+Cjxib2R5PgogIDxoMT5NSFRNTOWkieaPm+ODhuOCueODiOaIkOWKn++8gTwvaDE+CiAg
+PGRpdiBjbGFzcz0iY2FyZCI+CiAgICA8cD7jgZPjgozjga8gLm1odG1sIOODleOCoeOCpOODq+OB
+i+OCieWkieaPm+OBleOCjOOBn+aXpeacrOiqnuODmuODvOOCuOOBp+OBmeOAgjwvcD4KICAgIDxp
+bWcgc3JjPSJodHRwczovL2V4YW1wbGUuanAvYmFubmVyLnBuZyIgYWx0PSLjg5Djg4rjg7znlLvl
+g48iPgogIDwvZGl2PgogIDxkaXYgY2xhc3M9Im5vdGUiPkNTUzMg44K544K/44Kk44Or44Go55S7
+5YOP44GM44Oq44K544OI57WM55Sx44Gn5o+P55S744GV44KM44G+44GZ44CCPC9kaXY+CjwvYm9k
+eT4KPC9odG1sPgo=
+
+--===============5893066888147256135==
+Content-Type: text/css; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+MIME-Version: 1.0
+Content-Location: https://example.jp/style.css
+
+
+body { background: #f4f7fb; color: #202124; padding: 8px; }
+h1 { color: #0b57d0; font-size: 18px; }
+.card { background: #ffffff; border: 1px solid #dadce0; border-radius: 8px; p=
+adding: 8px; margin: 6px; }
+.note { background: #e8f0fe; color: #1967d2; border-radius: 6px; padding: 6px=
+; font-size: 11px; }
+
+--===============5893066888147256135==
+Content-Type: image/png
+Content-Transfer-Encoding: base64
+MIME-Version: 1.0
+Content-Location: https://example.jp/banner.png
+
+iVBORw0KGgoAAAANSUhEUgAAAFAAAAAwCAIAAAAJh2qgAAABAUlEQVR4nO3awU3DUBCE4fGvVwMn
+JHqgixTFiaLogh4scYg4pYIoB27YSIi342c8+Y52spmRHSleZTpfrkqCwqAwKAwKg8KgMChM++nE
+8+un/rn3l4flwbgrjMKgMG3jz5tPj8uDT28fRys8r/Vcnt2geRtbdfXF1trsp23nu8YXnjty+zpj
+mtuf2NQZx9CqrI7OlE+sTVneGYWhdpzjJqydicKgMCgMCoPCoDDUjnM86NTORGHY+QUpv2WQQVVK
+xxcEefRnNe09kE1PYt+WBzn9Lbd1p9Vk9pX+l088R9hafmuSspce0m3V/YfH0aEw0/2PaQeHwqAw
+KAwKw+gAW7sBfS9D0+LHGhoAAAAASUVORK5CYII=
+
+--===============5893066888147256135==--
