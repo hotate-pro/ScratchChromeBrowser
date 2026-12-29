@@ -2749,11 +2749,13 @@ def dispatch_http(
 
     qs = urllib.parse.parse_qs(query)
     if method == "GET":
-        if path in ("/", "/mhtml_converter.html"):
-            return 200, "text/html; charset=utf-8", (ROOT / "mhtml_converter.html").read_bytes(), extra_headers
-        if path == "/play":
+        if path in ("/", "/play"):
             eng = "Real Chromium (Blink + V8)" if isinstance(pool, ChromiumPool) else "Pure-Python Lite"
             return 200, "text/html; charset=utf-8", build_play_html(pool.http_port, ws_port, eng).encode("utf-8"), extra_headers
+        if path == "/health":
+            return jresp(200, {"ok": True, "service": "ScratchChrome", "play_url": "/play"})
+        if path == "/mhtml_converter.html":
+            return 200, "text/html; charset=utf-8", (ROOT / "mhtml_converter.html").read_bytes(), extra_headers
         if path == "/favicon.ico":
             return 204, "image/x-icon", b"", extra_headers
         if path == "/scaffolding-min.js":

@@ -50,7 +50,10 @@ sys.path.insert(0, str(ROOT / "src"))
 from chromium_server import (
     ChromiumPool,
     CommandReassembler,
+    HTTPCloudManager,
+    LiteBrowserPool,
     _load_char_map,
+    dispatch_http,
     encode_char_map_digits,
     make_http_handler,
 )
@@ -515,18 +518,21 @@ class _CompactHTMLParser(html.parser.HTMLParser):
             self._emit("<tr>")
         elif t == "img":
             src = ad.get("src", "").strip()
-            if src and self.image_fetcher and self.images_added < self.max_images and not src.startswith("data:"):
+            if src and self.image_fetcher and len(getattr(self, "_img_queue", [])) < self.max_images and not src.startswith("data:"):
                 w_attr = re.sub(r"\D", "", ad.get("width", ""))
                 h_attr = re.sub(r"\D", "", ad.get("height", ""))
                 if (w_attr and int(w_attr) < 24) or (h_attr and int(h_attr) < 24):
                     return
                 abs_src = urllib.parse.urljoin(self.base_url, src)
-                fetched = self.image_fetcher(abs_src)
-                if fetched is not None:
-                    self._flush_block()
-                    uri, dw, dh = fetched
-                    self._emit(f'<img src="{uri}" width="{dw}" height="{dh}">')
-                    self.images_added += 1
+                if not hasattr(self, "_img_queue"):
+                    self._img_queue: list[tuple[str, str]] = []
+                if any(u == abs_src for _, u in self._img_queue):
+                    return
+                self._flush_block()
+                token = f"__SC_IMG_{len(self._img_queue)}__"
+                self._img_queue.append((token, abs_src))
+                self._emit(token)
+                self.images_added += 1
         elif t == "a":
             href = ad.get("href", "").strip()
             if href and not href.startswith(("javascript:", "mailto:", "#")):
@@ -637,10 +643,41 @@ class _CompactHTMLParser(html.parser.HTMLParser):
             self._emit(f"<p>{html_mod.escape(txt[:140])}</p>")
             self._emitted_blocks += 1
 
+    def _resolve_images(self, html_str: str) -> str:
+        queue = getattr(self, "_img_queue", None)
+        if not queue or not self.image_fetcher:
+            return html_str
+        results: dict[str, str] = {}
+        if len(queue) == 1:
+            tok, u = queue[0]
+            fetched = self.image_fetcher(u)
+            if fetched is not None:
+                uri, dw, dh = fetched
+                results[tok] = f'<img src="{uri}" width="{dw}" height="{dh}">'
+            else:
+                results[tok] = ""
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(queue))) as ipool:
+                futs = {ipool.submit(self.image_fetcher, u): tok for tok, u in queue}
+                for fut in concurrent.futures.as_completed(futs):
+                    tok = futs[fut]
+                    try:
+                        fetched = fut.result()
+                        if fetched is not None:
+                            uri, dw, dh = fetched
+                            results[tok] = f'<img src="{uri}" width="{dw}" height="{dh}">'
+                        else:
+                            results[tok] = ""
+                    except Exception:
+                        results[tok] = ""
+        for tok, tag in results.items():
+            html_str = html_str.replace(tok, tag)
+        return html_str
+
     def build(self) -> tuple[str, str]:
         self._flush_block()
         title = (self.title or self.base_url).strip()[:32]
-        body = "".join(self._out)
+        body = self._resolve_images("".join(self._out))
         if not body:
             body = "<p>表示できるテキストがありませんでした。</p>"
         scripts_html = "".join(f"<script>{sc}</script>" for sc in self._inline_scripts)
@@ -813,7 +850,7 @@ class CompactHTMLFetcher:
                     headers={
                         "User-Agent": ua,
                         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                        "Accept-Language": "ja,en-US;q=0.9,en;q=0.8",
+                        "Accept-Language": "ja,en-US;q=0.9,en;q=0.8,ko;q=0.6,zh-CN;q=0.6",
                     },
                 )
                 with urllib.request.urlopen(r, timeout=10, context=ctx) as resp:
@@ -870,8 +907,8 @@ class CompactHTMLFetcher:
             if not re.search(r'<frame[^>]+src=', html_text, flags=re.I):
                 parse_source = _extract_main_html(html_text)
 
-            img_cb = lambda iurl: _fetch_image_data_px(iurl, ctx, self.USER_AGENT, max_w=16, max_h=14)
-            parser = _CompactHTMLParser(final_url, max_chars=max_chars, max_images=1, image_fetcher=img_cb)
+            img_cb = lambda iurl: _fetch_image_data_px(iurl, ctx, self.USER_AGENT, max_w=16, max_h=12)
+            parser = _CompactHTMLParser(final_url, max_chars=max_chars, max_images=4, image_fetcher=img_cb)
             parser.feed(parse_source)
             title, compact = parser.build()
 
@@ -977,16 +1014,53 @@ class CompactHTMLFetcher:
 
 
 def start_healthcheck_server(port: int, info_getter: Callable[[], dict[str, Any]]) -> socketserver.ThreadingTCPServer:
-    """Tiny stdlib HTTP healthcheck server so PaaS (belmo.io / Render) sees the service alive."""
+    """
+    HTTP server on 0.0.0.0:$PORT so opening the server URL directly opens `/play`,
+    `/health` returns 200 OK JSON for PaaS (belmo.io / Render), and `/api/cloud/*`
+    runs lazily with < 40 MB startup RAM!
+    """
+    state: dict[str, Any] = {"pool": None, "mgr": None}
+    init_lock = threading.Lock()
 
-    class HealthHandler(http.server.BaseHTTPRequestHandler):
-        def do_GET(self) -> None:
-            payload = json.dumps(info_getter(), ensure_ascii=False).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(payload)))
+    def _ensure_web_pool():
+        if state["pool"] is None:
+            with init_lock:
+                if state["pool"] is None:
+                    p = LiteBrowserPool(http_port=0)
+                    state["pool"] = p
+                    state["mgr"] = HTTPCloudManager(p)
+        return state["pool"], state["mgr"]
+
+    class PlayAndHealthHandler(http.server.BaseHTTPRequestHandler):
+        def _send(self, code: int, ctype: str, data: bytes, hdrs: list[tuple[str, str]] | None = None) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            for k, v in (hdrs or []):
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(data)))
             self.end_headers()
-            self.wfile.write(payload)
+            if data:
+                self.wfile.write(data)
+
+        def _dispatch(self, method: str) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path == "/health" and method == "GET":
+                self._send(200, "application/json; charset=utf-8", json.dumps(info_getter(), ensure_ascii=False).encode("utf-8"))
+                return
+            pool, mgr = _ensure_web_pool()
+            length = int(self.headers.get("Content-Length") or "0")
+            body = self.rfile.read(length) if length > 0 else b""
+            code, ctype, data, hdrs = dispatch_http(pool, mgr, method, parsed.path, parsed.query, body, ws_port=0, ws_server=None)
+            self._send(code, ctype, data, hdrs)
+
+        def do_OPTIONS(self) -> None:
+            self._dispatch("OPTIONS")
+
+        def do_GET(self) -> None:
+            self._dispatch("GET")
+
+        def do_POST(self) -> None:
+            self._dispatch("POST")
 
         def log_message(self, format: str, *args: Any) -> None:
             pass
@@ -995,9 +1069,9 @@ def start_healthcheck_server(port: int, info_getter: Callable[[], dict[str, Any]
         allow_reuse_address = True
         daemon_threads = True
 
-    srv = ReuseServer(("0.0.0.0", port), HealthHandler)
+    srv = ReuseServer(("0.0.0.0", port), PlayAndHealthHandler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    print(f"[health] HTTP healthcheck listening on 0.0.0.0:{port}/health")
+    print(f"[web] Live player (/) + healthcheck (/health) listening on 0.0.0.0:{port}/")
     return srv
 
 
@@ -1313,7 +1387,7 @@ def main() -> int:
         default=os.environ.get("RENDER_MODE", "auto"),
         help="auto=Scratch-First + lazy V8 for YouTube/SPAs (default), dom=always Scratch-First, dl/fb=always Chromium",
     )
-    ap.add_argument("--max-dom-chars", type=int, default=int(os.environ.get("MAX_DOM_CHARS", "4800")))
+    ap.add_argument("--max-dom-chars", type=int, default=int(os.environ.get("MAX_DOM_CHARS", "6400")))
     ap.add_argument("--raster-step", type=int, default=2, help="Pixel step for --render-mode fb (2..4)")
     ap.add_argument("--var-delay", type=float, default=None, help="Delay seconds between cloud var sets")
     ap.add_argument("--http-port", type=int, default=8765, help="Internal local HTTP port (dl/fb mode only)")

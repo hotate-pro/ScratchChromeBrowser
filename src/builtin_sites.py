@@ -421,6 +421,49 @@ def collect_required_chars() -> set[str]:
     # All 2,965 JIS X 0208 Level-1 Kanji
     for ch in _collect_jis_level1_kanji():
         chars.add(ch)
+    # Multi-language scripts:
+    # European Latin (French, German, Spanish, Portuguese, Italian, Polish, Turkish, Nordic, Czech...)
+    for cp in range(0x00A1, 0x0180):
+        chars.add(chr(cp))
+    # Greek
+    for cp in range(0x0391, 0x03CA):
+        chars.add(chr(cp))
+    # Cyrillic (Russian, Ukrainian...)
+    for cp in range(0x0401, 0x0450):
+        chars.add(chr(cp))
+    for ch in "ёЁєЄїЇіІґҐ":
+        chars.add(ch)
+    # Arabic (basic letters)
+    for cp in range(0x0621, 0x064B):
+        chars.add(chr(cp))
+    # High-frequency Simplified/Traditional Chinese web/UI characters
+    for ch in (
+        "这个们为说会时国来没着里么样给让对把过还从很都就也而但如所与和的了在是"
+        "我有不人他她它你好请谢欢迎页网站搜索登录注册视频图片新闻体育科技游戏音乐"
+        "电影书籍购物地图翻译邮箱设置帮助关于联系隐私条款版权发现推荐热门首查看更"
+        "多返回下载上传分享评论点赞收藏订阅消息通知账号密码确认取消编辑删除保存创"
+        "建开始结束成功失败错误载入中浏览"
+    ):
+        chars.add(ch)
+    # High-frequency Korean Hangul syllables
+    for ch in (
+        "가각간갈감갑갓강개객거건걸검것게겨격견결경계고곡곤골공과관광교구국군굴궁권"
+        "귀규균그극근글금급기긴길김까깨꺼꼬꾸꿈끝나낙난날남납낭내냉너넉널넓네녀년념"
+        "녕노녹논놀농뇌누눈눌느는늘능니단달담답당대덕던덜덤데도독돈돌동돼되두둔둘드"
+        "득든들등디따때떠또뚜뛰라락란랄람랍랑래랭러럭런럴럼럽레려력련렬령례로록론롤"
+        "롱료루류륙률륭르른를름리릭린림립마막만말망맞매맥맨맹머먹먼멀메며면멸명모목"
+        "몰몸못몽무묵문물미민밀믿바박반발밤밥방배백번벌범법베벽변별병보복본볼봉부북"
+        "분불붕비빈빌빗사삭산살삼상새색생서석선설섬섭성세셔소속손솔송쇄쇠수숙순술숨"
+        "숫쉬슈스슬습승시식신실심십싸쌍써쏘쓰씨아악안알암압앙애액야약양어억언얼엄업"
+        "에여역연열염영예오옥온올옴옹와완왕왜외요욕용우욱운울움웅원월위유육윤율융으"
+        "은을음응의이익인일임입있자작잔잘잠잡장재쟁저적전절점접정제조족존졸종좌죄주"
+        "죽준줄중즉즐즘증지직진질짐집징짜째쩌쪼찌차착찬찰참창채책처척천철청체초촉총"
+        "최추축춘출충취측층치칙친칠침칭카캐커컨컬컴케코콜콤콩쿠크큰클키타탁탄탈탐탑"
+        "탕태택터테토통투트특티파판팔패퍼페편평포폭표푸품풍프플피필하학한할함합항해"
+        "핵행향허헌험헤혀혁현혈협형혜호혹혼홀홍화확환활황회획효후훈훌휘휴흐흑흔흘흥"
+        "희히힘"
+    ):
+        chars.add(ch)
     # Extra UI & all built-in site text
     for ch in EXTRA_UI_TEXT:
         if ch >= " ":

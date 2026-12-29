@@ -255,19 +255,70 @@ def make_img_chart() -> bytes:
     return _png_bytes(img)
 
 
+def _load_first_font(candidates: list[str], size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont | None:
+    for p in candidates:
+        path = pathlib.Path(p)
+        if path.exists():
+            try:
+                return ImageFont.truetype(str(path), size=size)
+            except Exception:
+                continue
+    return None
+
+
+def load_multilang_fonts(size: int) -> dict[str, ImageFont.FreeTypeFont | ImageFont.ImageFont]:
+    jp = load_japanese_font(size)
+    kr = _load_first_font([
+        r"C:\Windows\Fonts\malgunbd.ttf",
+        r"C:\Windows\Fonts\malgun.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+    ], size) or jp
+    zh = _load_first_font([
+        r"C:\Windows\Fonts\msyhbd.ttc",
+        r"C:\Windows\Fonts\msyh.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+    ], size) or jp
+    intl = _load_first_font([
+        r"C:\Windows\Fonts\segoeuib.ttf",
+        r"C:\Windows\Fonts\segoeui.ttf",
+        r"C:\Windows\Fonts\arialbd.ttf",
+        r"C:\Windows\Fonts\arial.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    ], size) or jp
+    return {"jp": jp, "kr": kr, "zh": zh, "intl": intl}
+
+
+def _pick_font_for_char(ch: str, fonts: dict[str, ImageFont.FreeTypeFont | ImageFont.ImageFont], default_font: ImageFont.FreeTypeFont | ImageFont.ImageFont):
+    cp = ord(ch)
+    if 0xAC00 <= cp <= 0xD7AF:
+        return fonts.get("kr", default_font)
+    if (0x00A1 <= cp <= 0x024F) or (0x0370 <= cp <= 0x052F) or (0x0600 <= cp <= 0x06FF):
+        return fonts.get("intl", default_font)
+    if 0x4E00 <= cp <= 0x9FFF:
+        # Prefer JP font for JIS chars, fallback to ZH for Simplified Chinese-only chars
+        try:
+            ch.encode("cp932")
+            return default_font
+        except UnicodeEncodeError:
+            return fonts.get("zh", default_font)
+    return default_font
+
+
 def generate_all_assets(chars: Iterable[str]) -> tuple[list[tuple[str, bytes, int, int, int]], list[tuple[str, bytes, int, int, int]]]:
     """
     Returns (glyph_costumes, image_costumes) where each item is
     (costume_name, png_bytes, cx, cy, bitmap_res).
     """
-    font = load_japanese_font(20)
+    fonts = load_multilang_fonts(20)
+    font = fonts["jp"]
     glyphs: list[tuple[str, bytes, int, int, int]] = []
     seen: set[str] = set()
     for ch in sorted(set(chars)):
         if ch in seen:
             continue
         seen.add(ch)
-        data = render_glyph_png(ch, font, size=24)
+        chosen_font = _pick_font_for_char(ch, fonts, font)
+        data = render_glyph_png(ch, chosen_font, size=24)
         glyphs.append((f"g_{ch}", data, 12, 12, 2))
     glyphs.append(("g_unknown", render_glyph_png("□", font, size=24), 12, 12, 2))
 
