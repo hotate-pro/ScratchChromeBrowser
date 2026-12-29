@@ -53,6 +53,7 @@ from chromium_server import (
     encode_char_map_digits,
     make_http_handler,
 )
+from mhtml_to_scratch import _image_bytes_to_data_px
 
 # Exact 5 burst data channel variable names (without "☁ " prefix for scratchattach)
 DATA_CHANNELS = ("PAL", "META", "FRAME", "C4", "C5")
@@ -186,22 +187,77 @@ def connect_scratchattach_cloud(
     raise ValueError(f"Unknown platform: {platform!r}")
 
 
-class _CompactHTMLParser(html.parser.HTMLParser):
-    """Converts any real-world webpage into clean, compact HTML for Scratch's native engine."""
+_ALLOWED_CSS_PROPS = {
+    "background", "background-color", "color", "border", "border-radius",
+    "padding", "margin", "text-align", "font-size", "display",
+    "grid-template-columns", "flex-direction", "gap",
+}
 
-    def __init__(self, base_url: str, max_chars: int = 2800) -> None:
+
+def _sanitize_inline_style(raw_style: str) -> str:
+    if not raw_style:
+        return ""
+    out: list[str] = []
+    for part in raw_style.split(";"):
+        if ":" not in part:
+            continue
+        k, v = part.split(":", 1)
+        kl = k.strip().lower()
+        vl = v.strip()
+        if kl in _ALLOWED_CSS_PROPS and vl and len(vl) <= 48 and "url(" not in vl.lower():
+            out.append(f"{kl}:{vl}")
+    return ";".join(out)
+
+
+def _fetch_image_data_px(img_url: str, ctx: ssl.SSLContext, ua: str, max_w: int = 18, max_h: int = 16) -> tuple[str, int, int] | None:
+    try:
+        req = urllib.request.Request(img_url, headers={"User-Agent": ua, "Accept": "image/*,*/*;q=0.8"})
+        with urllib.request.urlopen(req, timeout=8, context=ctx) as resp:
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if "svg" in ctype or "gif" in ctype and img_url.lower().endswith(".gif") and "spacer" in img_url.lower():
+                return None
+            raw = resp.read(1_500_000)
+        res = _image_bytes_to_data_px(raw, w=max_w, h=max_h)
+        if not res:
+            return None
+        uri, dw, dh = res
+        # Scale up nicely for Scratch viewport display while keeping aspect ratio
+        if dw < 50 and dh < 50:
+            dw = min(130, dw * 2)
+            dh = min(120, dh * 2)
+        return uri, dw, dh
+    except Exception:
+        return None
+
+
+class _CompactHTMLParser(html.parser.HTMLParser):
+    """Converts any real-world webpage into clean, styled HTML (with real images!) for Scratch's native engine."""
+
+    def __init__(
+        self,
+        base_url: str,
+        max_chars: int = 4800,
+        max_images: int = 2,
+        image_fetcher: Callable[[str], tuple[str, int, int] | None] | None = None,
+    ) -> None:
         super().__init__(convert_charrefs=True)
         self.base_url = base_url
         self.max_chars = max_chars
+        self.max_images = max_images
+        self.image_fetcher = image_fetcher
+        self.images_added = 0
         self.title = ""
+        self.body_bg = ""
         self._in_title = False
+        self._in_style = False
+        self._style_buf: list[str] = []
         self._skip = 0
         self._out: list[str] = []
         self._out_len = 0
-        self._in_tag_stack: list[str] = []
         self._block_tag = ""
         self._block_buf: list[str] = []
         self._block_oc = ""
+        self._block_style = ""
         self._in_a = False
         self._a_href = ""
         self._a_text: list[str] = []
@@ -220,21 +276,23 @@ class _CompactHTMLParser(html.parser.HTMLParser):
         if not self._block_tag:
             return
         txt = re.sub(r"\s+", " ", "".join(self._block_buf)).strip()
-        tag, oc = self._block_tag, self._block_oc
+        tag, oc, sty = self._block_tag, self._block_oc, self._block_style
         self._block_tag = ""
         self._block_buf = []
         self._block_oc = ""
+        self._block_style = ""
         if not txt:
             return
+        style_attr = f' style="{html_mod.escape(sty, quote=True)}"' if sty else ""
         if tag == "button":
             if oc and len(oc) <= 80:
-                self._emit(f'<button onclick="{html_mod.escape(oc, quote=True)}">{html_mod.escape(txt[:60])}</button>')
+                self._emit(f'<button onclick="{html_mod.escape(oc, quote=True)}"{style_attr}>{html_mod.escape(txt[:60])}</button>')
             else:
-                self._emit(f"<button>{html_mod.escape(txt[:60])}</button>")
+                self._emit(f"<button{style_attr}>{html_mod.escape(txt[:60])}</button>")
         elif tag in ("h1", "h2", "h3"):
-            self._emit(f"<{tag}>{html_mod.escape(txt[:100])}</{tag}>")
+            self._emit(f"<{tag}{style_attr}>{html_mod.escape(txt[:100])}</{tag}>")
         else:
-            self._emit(f"<p>{html_mod.escape(txt[:160])}</p>")
+            self._emit(f"<p{style_attr}>{html_mod.escape(txt[:160])}</p>")
         self._emitted_blocks += 1
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
@@ -247,13 +305,39 @@ class _CompactHTMLParser(html.parser.HTMLParser):
             else:
                 self._skip += 1
             return
-        if t in ("style", "noscript", "svg", "iframe", "footer"):
+        if t == "style":
+            self._in_style = True
+            return
+        if t in ("noscript", "svg", "iframe", "footer"):
             self._skip += 1
             return
         if self._skip > 0:
             return
-        if t == "title":
+        if t == "body":
+            bg = ad.get("bgcolor", "").strip()
+            st = _sanitize_inline_style(ad.get("style", ""))
+            if bg and not self.body_bg:
+                self.body_bg = bg
+            elif "background:" in st or "background-color:" in st:
+                for p in st.split(";"):
+                    if p.startswith(("background:", "background-color:")):
+                        self.body_bg = p.split(":", 1)[1].strip()
+        elif t == "title":
             self._in_title = True
+        elif t == "img":
+            src = ad.get("src", "").strip()
+            if src and self.image_fetcher and self.images_added < self.max_images and not src.startswith("data:"):
+                w_attr = re.sub(r"\D", "", ad.get("width", ""))
+                h_attr = re.sub(r"\D", "", ad.get("height", ""))
+                if (w_attr and int(w_attr) < 24) or (h_attr and int(h_attr) < 24):
+                    return
+                abs_src = urllib.parse.urljoin(self.base_url, src)
+                fetched = self.image_fetcher(abs_src)
+                if fetched is not None:
+                    self._flush_block()
+                    uri, dw, dh = fetched
+                    self._emit(f'<img src="{uri}" width="{dw}" height="{dh}">')
+                    self.images_added += 1
         elif t == "a":
             href = ad.get("href", "").strip()
             if href and not href.startswith(("javascript:", "mailto:", "#")):
@@ -267,6 +351,11 @@ class _CompactHTMLParser(html.parser.HTMLParser):
             self._block_tag = t
             self._block_buf = []
             self._block_oc = ad.get("onclick", "").strip() if t == "button" else ""
+            sty = _sanitize_inline_style(ad.get("style", ""))
+            al = ad.get("align", "").strip().lower()
+            if al in ("center", "right", "left") and "text-align" not in sty:
+                sty = (sty + ";" if sty else "") + f"text-align:{al}"
+            self._block_style = sty
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
@@ -280,7 +369,10 @@ class _CompactHTMLParser(html.parser.HTMLParser):
             elif self._skip > 0:
                 self._skip -= 1
             return
-        if t in ("style", "noscript", "svg", "iframe", "footer"):
+        if t == "style":
+            self._in_style = False
+            return
+        if t in ("noscript", "svg", "iframe", "footer"):
             if self._skip > 0:
                 self._skip -= 1
             return
@@ -301,6 +393,10 @@ class _CompactHTMLParser(html.parser.HTMLParser):
     def handle_data(self, data: str) -> None:
         if self._in_script:
             self._script_buf.append(data)
+            return
+        if self._in_style:
+            if sum(len(s) for s in self._style_buf) < 420:
+                self._style_buf.append(data)
             return
         if self._skip > 0:
             return
@@ -326,8 +422,16 @@ class _CompactHTMLParser(html.parser.HTMLParser):
         if not body:
             body = "<p>表示できるテキストがありませんでした。</p>"
         scripts_html = "".join(f"<script>{sc}</script>" for sc in self._inline_scripts)
+        css_extra = ""
+        if self.body_bg:
+            css_extra += f"body{{background:{self.body_bg};padding:4px;}}"
+        raw_css = re.sub(r"/\*.*?\*/", "", "".join(self._style_buf), flags=re.S)
+        raw_css = re.sub(r"\s+", " ", raw_css).strip()
+        if raw_css and len(raw_css) <= 320 and "@" not in raw_css:
+            css_extra += raw_css
+        style_tag = f"<style>{css_extra}</style>" if css_extra else ""
         html_out = (
-            f"<html><head><title>{html_mod.escape(title)}</title></head>"
+            f"<html><head><title>{html_mod.escape(title)}</title>{style_tag}</head>"
             f"<body>{body}<a href=\"chrome://newtab\">ホームへ戻る</a>{scripts_html}</body></html>"
         )
         return title, html_out
@@ -464,33 +568,59 @@ class CompactHTMLFetcher:
                 return furl, rb.decode("utf-8", errors="replace")
 
             final_url, html_text = _fetch_decoded(url)
-            parser = _CompactHTMLParser(final_url, max_chars=max_chars)
+            img_cb = lambda iurl: _fetch_image_data_px(iurl, ctx, self.USER_AGENT, max_w=16, max_h=14)
+            parser = _CompactHTMLParser(final_url, max_chars=max_chars, max_images=1, image_fetcher=img_cb)
             parser.feed(html_text)
             title, compact = parser.build()
 
-            # Support classic <frameset> / <frame src="..."> pages (e.g., 阿部寛のホームページ!)
+            # Support classic <frameset> / <frame src="..."> pages with real 2-column Flex layout!
             frame_srcs = re.findall(r'<frame[^>]+src=["\']?([^"\'\s>]+)["\']?', html_text, flags=re.I)
             if frame_srcs and (len(parser._out) <= 2 or "表示できるテキストがありませんでした" in compact):
-                merged_parts: list[str] = []
-                # Prefer right/main frame first (or second frame when 2-column menu+main)
-                ordered = frame_srcs[1:] + frame_srcs[:1] if len(frame_srcs) >= 2 else frame_srcs
-                for fsrc in ordered[:2]:
-                    furl = urllib.parse.urljoin(final_url, fsrc)
+                if len(frame_srcs) >= 2:
+                    left_url = urllib.parse.urljoin(final_url, frame_srcs[0])
+                    right_url = urllib.parse.urljoin(final_url, frame_srcs[1])
+                    left_html = ""
+                    left_bg = "#f0f0ff"
+                    right_html = ""
+                    right_bg = "#ffffff"
+                    try:
+                        lu, lraw = _fetch_decoded(left_url)
+                        lp = _CompactHTMLParser(lu, max_chars=900, max_images=0)
+                        lp.feed(lraw)
+                        lp._flush_block()
+                        left_html = "".join(lp._out)
+                        if lp.body_bg:
+                            left_bg = lp.body_bg
+                    except Exception:
+                        pass
+                    try:
+                        ru, rraw = _fetch_decoded(right_url)
+                        rp_p = _CompactHTMLParser(ru, max_chars=max(1600, max_chars - len(left_html) - 220), max_images=1, image_fetcher=img_cb)
+                        rp_p.feed(rraw)
+                        rp_p._flush_block()
+                        right_html = "".join(rp_p._out)
+                        if rp_p.body_bg:
+                            right_bg = rp_p.body_bg
+                    except Exception:
+                        pass
+                    if left_html or right_html:
+                        compact = (
+                            f"<html><head><title>{html_mod.escape(title)}</title>"
+                            f"<style>body{{background:#f8fafc;padding:2px;}}</style></head>"
+                            f"<body><div style=\"display:flex;gap:6px;\">"
+                            f"<div style=\"background:{left_bg};border:1px solid #d0d7e4;border-radius:4px;padding:4px;\">{left_html}</div>"
+                            f"<div style=\"background:{right_bg};border:1px solid #d0d7e4;border-radius:4px;padding:6px;\">{right_html}</div>"
+                            f"</div></body></html>"
+                        )
+                else:
+                    furl = urllib.parse.urljoin(final_url, frame_srcs[0])
                     try:
                         fu, fhtml = _fetch_decoded(furl)
-                        fp = _CompactHTMLParser(fu, max_chars=max(600, max_chars // 2))
+                        fp = _CompactHTMLParser(fu, max_chars=max_chars, max_images=1, image_fetcher=img_cb)
                         fp.feed(fhtml)
-                        body_inner = "".join(fp._out)
-                        if body_inner:
-                            merged_parts.append(body_inner)
+                        _, compact = fp.build()
                     except Exception:
-                        continue
-                if merged_parts:
-                    compact = (
-                        f"<html><head><title>{html_mod.escape(title)}</title></head>"
-                        f"<body>{''.join(merged_parts)[:max_chars]}"
-                        f"<a href=\"chrome://newtab\">ホームへ戻る</a></body></html>"
-                    )
+                        pass
             return final_url, title, compact
         except Exception as exc:
             err_html = (
@@ -720,7 +850,7 @@ def main() -> int:
         default=os.environ.get("RENDER_MODE", "dom"),
         help="dom=Scratch-First raw HTML (zero Chromium, default), dl=Blink Display-List, fb=RLE raster",
     )
-    ap.add_argument("--max-dom-chars", type=int, default=int(os.environ.get("MAX_DOM_CHARS", "2800")))
+    ap.add_argument("--max-dom-chars", type=int, default=int(os.environ.get("MAX_DOM_CHARS", "4800")))
     ap.add_argument("--raster-step", type=int, default=2, help="Pixel step for --render-mode fb (2..4)")
     ap.add_argument("--var-delay", type=float, default=None, help="Delay seconds between cloud var sets")
     ap.add_argument("--http-port", type=int, default=8765, help="Internal local HTTP port (dl/fb mode only)")

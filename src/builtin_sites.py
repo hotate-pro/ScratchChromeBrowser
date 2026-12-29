@@ -388,6 +388,26 @@ EXTRA_UI_TEXT = (
 )
 
 
+def _collect_jis_level1_kanji() -> list[str]:
+    """Return all 2,965 JIS X 0208 Level-1 Kanji using stdlib cp932."""
+    out: list[str] = []
+    for hi in range(0x88, 0x99):
+        for lo in range(0x40, 0xFD):
+            if lo == 0x7F:
+                continue
+            if hi == 0x88 and lo < 0x9F:
+                continue
+            if hi == 0x98 and lo > 0x72:
+                continue
+            try:
+                ch = bytes([hi, lo]).decode("cp932")
+                if len(ch) == 1 and "\u4e00" <= ch <= "\u9fff":
+                    out.append(ch)
+            except Exception:
+                pass
+    return out
+
+
 def collect_required_chars() -> set[str]:
     chars: set[str] = set()
     # ASCII printable
@@ -398,6 +418,9 @@ def collect_required_chars() -> set[str]:
         chars.add(chr(cp))
     for cp in range(0x30A1, 0x30FB):
         chars.add(chr(cp))
+    # All 2,965 JIS X 0208 Level-1 Kanji
+    for ch in _collect_jis_level1_kanji():
+        chars.add(ch)
     # Extra UI & all built-in site text
     for ch in EXTRA_UI_TEXT:
         if ch >= " ":
