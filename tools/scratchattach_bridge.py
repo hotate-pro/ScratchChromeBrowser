@@ -114,14 +114,14 @@ class ScratchAttachCloudAdapter:
             if self.var_delay > 0:
                 time.sleep(self.var_delay)
 
-    def set_vars_batch(self, mapping: dict[str, Any]) -> int:
-        """Atomically batch-send multiple cloud vars using scratchattach `set_vars` with zero double-sleep."""
+    def set_vars_batch(self, mapping: dict[str, Any], force: bool = False) -> int:
+        """Atomically batch-send multiple cloud vars using scratchattach `set_vars`."""
         clean_map: dict[str, str] = {}
         with self._lock:
             for name, value in mapping.items():
                 clean = normalize_var_name(name)
                 sval = validate_cloud_value(clean, value)
-                if clean not in ("SEQ", "ACK", "PING") and self._last_sent.get(clean) == sval:
+                if not force and clean not in ("SEQ", "ACK", "PING") and self._last_sent.get(clean) == sval:
                     continue
                 clean_map[clean] = sval
             if not clean_map:
@@ -131,9 +131,9 @@ class ScratchAttachCloudAdapter:
             else:
                 for k, v in clean_map.items():
                     self.cloud.set_var(k, v)
-                    if self.var_delay > 0:
-                        time.sleep(self.var_delay)
             self._last_sent.update(clean_map)
+            if self.var_delay > 0:
+                time.sleep(self.var_delay)
             return len(clean_map)
 
     def on_set(self, callback: Callable[[str, str], None]) -> None:
@@ -207,8 +207,8 @@ def connect_scratchattach_cloud(
                 session = sa.login(username, password)
 
         cloud = session.connect_cloud(pid)
-        delay = 0.0 if var_delay is None else var_delay
-        print(f"[scratchattach] Connected to Official scratch.mit.edu cloud (project_id={pid}, fast-batch=on)")
+        delay = 0.10 if var_delay is None else var_delay
+        print(f"[scratchattach] Connected to Official scratch.mit.edu cloud (project_id={pid}, batch-cooldown={delay}s)")
         return ScratchAttachCloudAdapter(cloud, var_delay=delay)
 
     raise ValueError(f"Unknown platform: {platform!r}")
@@ -1173,18 +1173,29 @@ class ScratchAttachBridge:
                     start = ci * CHUNK_PAYLOAD_DIGITS
                     part = burst_payload[start : start + CHUNK_PAYLOAD_DIGITS]
                     batch[ch_name] = "1" + part
-                self._ack_event.clear()
                 batch["SEQ"] = str(seq)
-                if hasattr(self.transport, "set_vars_batch"):
-                    self.transport.set_vars_batch(batch)
-                else:
-                    for k, v in batch.items():
-                        self.transport.set_var(k, v)
-                if bidx < total_bursts:
+
+                max_attempts = 3 if bidx < total_bursts else 1
+                for attempt in range(max_attempts):
+                    self._ack_event.clear()
+                    if hasattr(self.transport, "set_vars_batch"):
+                        try:
+                            self.transport.set_vars_batch(batch, force=(attempt > 0))
+                        except TypeError:
+                            self.transport.set_vars_batch(batch)
+                    else:
+                        for k, v in batch.items():
+                            self.transport.set_var(k, v)
+                    if bidx >= total_bursts:
+                        break
                     deadline = time.monotonic() + self.ack_timeout
                     while self._ack_val != seq and time.monotonic() < deadline:
                         self._ack_event.wait(timeout=min(0.02, max(0.0, deadline - time.monotonic())))
                         self._ack_event.clear()
+                    if self._ack_val == seq:
+                        break
+                    if attempt + 1 < max_attempts:
+                        print(f"[scratchattach] ACK timeout on burst {bidx}/{total_bursts} (seq={seq}), retrying...")
 
         stats = {"kind": kind, "digits": len(env_digits), "bursts": total_bursts, "label": label}
         print(f"[scratchattach] Sent frame #{self.frame_id} (kind={kind}, {len(env_digits):,} digits, {total_bursts} bursts) {label}")
@@ -1344,11 +1355,13 @@ def main() -> int:
         print("[Scratch-First] dom mode enabled: ZERO Chromium (pure Python fetcher, < 40 MB RAM!)")
 
     adapter = connect_scratchattach_cloud(args.platform, args.project_id, var_delay=args.var_delay)
+    ack_t = 0.85 if args.platform == "scratch" else 0.25
     bridge = ScratchAttachBridge(
         pool,
         adapter,
         render_mode=args.render_mode,
         raster_step=args.raster_step,
+        ack_timeout=ack_t,
         max_dom_chars=args.max_dom_chars,
     )
     try:
