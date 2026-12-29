@@ -1264,9 +1264,11 @@ class ScratchAttachBridge:
         ack_timeout: float = 0.45,
         max_dom_chars: int = 12000,
         v8_idle_seconds: float = 120.0,
+        reconnect_fn: Callable[[], Any] | None = None,
     ) -> None:
         self.pool = pool
         self.transport = transport
+        self.reconnect_fn = reconnect_fn
         self.render_mode = render_mode
         self.raster_step = raster_step
         self.ack_timeout = ack_timeout
@@ -1290,6 +1292,33 @@ class ScratchAttachBridge:
         self._stop_event = threading.Event()
         if render_mode == "auto":
             threading.Thread(target=self._v8_idle_reaper, daemon=True).start()
+        if reconnect_fn is not None:
+            threading.Thread(target=self._cloud_heartbeat_loop, daemon=True).start()
+
+    def _cloud_heartbeat_loop(self) -> None:
+        """Keep `☁ PING = 2` alive on scratch.mit.edu / TurboWarp and auto-reconnect dropped sockets."""
+        while not self._stop_event.wait(timeout=25.0):
+            try:
+                if self._send_lock.acquire(blocking=False):
+                    try:
+                        self.transport.set_var("PING", "2")
+                    finally:
+                        self._send_lock.release()
+            except Exception as exc:
+                print(f"[scratchattach] Heartbeat failed ({exc}); attempting reconnect...")
+                if self.reconnect_fn is not None:
+                    try:
+                        try:
+                            self.transport.close()
+                        except Exception:
+                            pass
+                        new_tr = self.reconnect_fn()
+                        new_tr.on_set(self._handle_var_update)
+                        new_tr.set_var("PING", "2")
+                        self.transport = new_tr
+                        print("[scratchattach] Reconnected cloud adapter successfully.")
+                    except Exception as r_exc:
+                        print(f"[scratchattach] Reconnect failed: {r_exc}")
 
     def _ensure_v8_pool(self) -> ChromiumPool | None:
         with self._pool_lock:
@@ -1594,6 +1623,7 @@ def main() -> int:
         raster_step=args.raster_step,
         ack_timeout=ack_t,
         max_dom_chars=args.max_dom_chars,
+        reconnect_fn=lambda: connect_scratchattach_cloud(args.platform, args.project_id, var_delay=args.var_delay),
     )
     try:
         bridge.start(push_initial=(args.render_mode in ("dl", "fb")))

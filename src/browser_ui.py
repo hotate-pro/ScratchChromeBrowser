@@ -1430,6 +1430,7 @@ def build_browser_ui(sp: TargetBuilder) -> None:
         sp.set_var("CLD_LAST", 0),
         sp.set_var("CLD_REQ_SEQ", 0),
         sp.set_var("CLD_TX_TIME", 0),
+        sp.set_var("CLD_HELLO_T", sp.timer()),
         sp.set_var("CLD_ACC", ""),
         sp.set_var("CLD_EXPECT_FID", -1),
         sp.set_var("CLD_EXPECT_IDX", 0),
@@ -1457,6 +1458,10 @@ def build_browser_ui(sp: TargetBuilder) -> None:
                 sp.call_proc("cloud_send_cmd", [sp.join("FETCH:", sp.var("JS_FETCH_URL"))]),
             ]),
             sp.call_proc("cloud_pump_tx", []),
+            sp.if_(sp.land(sp.eq(sp.var("☁ PING"), 0), sp.gt(sp.sub(sp.timer(), sp.var("CLD_HELLO_T")), 3.0)), [
+                sp.set_var("CLD_HELLO_T", sp.timer()),
+                sp.call_proc("cloud_send_cmd", ["HELLO"]),
+            ]),
             sp.if_(sp.land(sp.eq(sp.var("☁ PING"), 1), sp.lnot(sp.eq(sp.var("☁ SEQ"), sp.var("CLD_LAST")))), [
                 sp.call_proc("cloud_apply_update", []),
             ]),

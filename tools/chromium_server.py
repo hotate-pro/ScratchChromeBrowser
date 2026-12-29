@@ -1834,7 +1834,95 @@ class ChromiumPool:
 # Zero-Chromium Pure-Python Fallback Pool (PythonAnywhere Free / Lite PaaS)
 # ---------------------------------------------------------------------------
 
-def _load_lite_font(size: int = 12) -> ImageFont.ImageFont | ImageFont.FreeTypeFont:
+class _Sb3GlyphRenderer:
+    """Renders crisp Japanese/multi-language text directly from `dist/ScratchChrome.sb3` g_<ch> costumes (zero OS fonts required!)."""
+
+    def __init__(self, sb3_path: pathlib.Path | None = None) -> None:
+        self.sb3_path = sb3_path or (ROOT / "dist" / "ScratchChrome.sb3")
+        self._lock = threading.Lock()
+        self._loaded = False
+        self._costume_md5: dict[str, str] = {}
+        self._zf: Any = None
+        self._alpha_cache: dict[tuple[str, int], Image.Image | None] = {}
+
+    def _ensure_loaded(self) -> None:
+        if self._loaded:
+            return
+        with self._lock:
+            if self._loaded:
+                return
+            self._loaded = True
+            try:
+                import zipfile
+                if self.sb3_path.exists():
+                    zf = zipfile.ZipFile(self.sb3_path, "r")
+                    doc = json.loads(zf.read("project.json").decode("utf-8"))
+                    if len(doc.get("targets", [])) >= 2:
+                        for c in doc["targets"][1].get("costumes", []):
+                            name = c.get("name", "")
+                            if name.startswith("g_"):
+                                self._costume_md5[name] = c.get("md5ext", "")
+                    self._zf = zf
+            except Exception:
+                self._zf = None
+
+    def _get_alpha(self, ch: str, size: int) -> Image.Image | None:
+        key = (ch, size)
+        if key in self._alpha_cache:
+            return self._alpha_cache[key]
+        self._ensure_loaded()
+        md5 = self._costume_md5.get("g_" + ch) or self._costume_md5.get("g_unknown")
+        if not md5 or self._zf is None:
+            self._alpha_cache[key] = None
+            return None
+        try:
+            with self._lock:
+                raw = self._zf.read(md5)
+            im = Image.open(io.BytesIO(raw)).convert("RGBA")
+            alpha = im.split()[3]
+            if alpha.size != (size, size):
+                alpha = alpha.resize((size, size), Image.Resampling.LANCZOS)
+            self._alpha_cache[key] = alpha
+            return alpha
+        except Exception:
+            self._alpha_cache[key] = None
+            return None
+
+    def draw_text(self, img: Image.Image, pos: tuple[int, int], text: str, fill: tuple[int, int, int] = (31, 36, 48), size: int = 12) -> None:
+        x, y = int(pos[0]), int(pos[1])
+        w_img, h_img = img.size
+        gsize = max(10, int(size))
+        for ch in text:
+            if ch in (" ", "\t"):
+                x += max(4, gsize // 2)
+                continue
+            if ch == "\u3000":
+                x += gsize
+                continue
+            if x > w_img:
+                break
+            alpha = self._get_alpha(ch, gsize)
+            if alpha is not None and 0 <= y + gsize and y < h_img:
+                color_tile = Image.new("RGB", (gsize, gsize), fill)
+                img.paste(color_tile, (x, y), alpha)
+            x += max(5, int(gsize * 0.58)) if ord(ch) < 128 else gsize
+
+
+_SB3_GLYPH_RENDERER: _Sb3GlyphRenderer | None = None
+_SB3_GLYPH_LOCK = threading.Lock()
+
+
+def _get_sb3_glyph_renderer() -> _Sb3GlyphRenderer:
+    global _SB3_GLYPH_RENDERER
+    if _SB3_GLYPH_RENDERER is None:
+        with _SB3_GLYPH_LOCK:
+            if _SB3_GLYPH_RENDERER is None:
+                _SB3_GLYPH_RENDERER = _Sb3GlyphRenderer()
+    return _SB3_GLYPH_RENDERER
+
+
+def _load_lite_font(size: int = 12) -> ImageFont.FreeTypeFont | None:
+    """Return a CJK-capable TrueType/OpenType font, or None to trigger `.sb3` glyph-atlas rendering."""
     candidates = [
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
@@ -1843,7 +1931,6 @@ def _load_lite_font(size: int = 12) -> ImageFont.ImageFont | ImageFont.FreeTypeF
         r"C:\Windows\Fonts\BIZ-UDGothicR.ttc",
         r"C:\Windows\Fonts\meiryo.ttc",
         r"C:\Windows\Fonts\YuGothR.ttc",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     ]
     for fp in candidates:
         if pathlib.Path(fp).exists():
@@ -1851,7 +1938,30 @@ def _load_lite_font(size: int = 12) -> ImageFont.ImageFont | ImageFont.FreeTypeF
                 return ImageFont.truetype(fp, size)
             except Exception:
                 pass
-    return ImageFont.load_default()
+    # Also try fontconfig on Linux if available
+    if shutil.which("fc-match"):
+        try:
+            out = subprocess.check_output(["fc-match", "-f", "%{file}", ":lang=ja"], timeout=2.0, text=True).strip()
+            if out and pathlib.Path(out).exists():
+                return ImageFont.truetype(out, size)
+        except Exception:
+            pass
+    return None
+
+
+def _draw_lite_text(
+    img: Image.Image,
+    draw: ImageDraw.ImageDraw,
+    pos: tuple[int, int],
+    text: str,
+    fill: tuple[int, int, int],
+    font: ImageFont.FreeTypeFont | None,
+    size: int = 12,
+) -> None:
+    if font is not None:
+        draw.text(pos, text, fill=fill, font=font)
+    else:
+        _get_sb3_glyph_renderer().draw_text(img, pos, text, fill=fill, size=size)
 
 
 class _LiteHTMLParser(html.parser.HTMLParser):
@@ -2101,7 +2211,7 @@ class _LiteTab:
         pad_x = 14
         max_w = vp_w - pad_x * 2
         draw.rectangle([0, 0, vp_w, 24], fill=(232, 240, 254))
-        draw.text((10, 5), f"Lite Mode: {self.title}", fill=(26, 115, 232), font=f_body)
+        _draw_lite_text(img, draw, (10, 5), f"Lite Mode: {self.title}", (26, 115, 232), f_body, 12)
         y = 32 - self.scroll_y
         total_h = 32
         for it in self.items:
@@ -2109,17 +2219,17 @@ class _LiteTab:
             txt = it["text"]
             if kind == "h1":
                 if -30 < y < vp_h:
-                    draw.text((pad_x, y), txt[:44], fill=(23, 78, 166), font=f_h1)
+                    _draw_lite_text(img, draw, (pad_x, y), txt[:44], (23, 78, 166), f_h1, 17)
                 y += 26
                 total_h += 26
             elif kind in ("h2", "h3"):
                 if -24 < y < vp_h:
-                    draw.text((pad_x, y), txt[:52], fill=(11, 87, 208), font=f_h2)
+                    _draw_lite_text(img, draw, (pad_x, y), txt[:52], (11, 87, 208), f_h2, 14)
                 y += 22
                 total_h += 22
             elif kind == "a":
                 if -22 < y < vp_h:
-                    draw.text((pad_x, y), txt[:54], fill=(26, 115, 232), font=f_body)
+                    _draw_lite_text(img, draw, (pad_x, y), txt[:54], (26, 115, 232), f_body, 12)
                     self.hitboxes.append((pad_x, max(0, y), vp_w - pad_x, min(vp_h, y + 18), "a", it["href"]))
                 y += 20
                 total_h += 20
@@ -2127,7 +2237,7 @@ class _LiteTab:
                 if -28 < y < vp_h:
                     bw = min(max_w, max(84, len(txt) * 11 + 24))
                     draw.rounded_rectangle([pad_x, y, pad_x + bw, y + 24], radius=6, fill=(26, 115, 232))
-                    draw.text((pad_x + 12, y + 5), txt[:36], fill=(255, 255, 255), font=f_body)
+                    _draw_lite_text(img, draw, (pad_x + 12, y + 5), txt[:36], (255, 255, 255), f_body, 12)
                     self.hitboxes.append((pad_x, max(0, y), pad_x + bw, min(vp_h, y + 24), "btn", txt))
                 y += 30
                 total_h += 30
@@ -2135,7 +2245,7 @@ class _LiteTab:
                 val = self.input_values.get(it["href"], "")
                 if -28 < y < vp_h:
                     draw.rounded_rectangle([pad_x, y, vp_w - pad_x, y + 24], radius=6, fill=(255, 255, 255), outline=(180, 192, 208))
-                    draw.text((pad_x + 8, y + 5), (val or txt)[:44], fill=((31, 36, 48) if val else (130, 140, 155)), font=f_body)
+                    _draw_lite_text(img, draw, (pad_x + 8, y + 5), (val or txt)[:44], ((31, 36, 48) if val else (130, 140, 155)), f_body, 12)
                     self.hitboxes.append((pad_x, max(0, y), vp_w - pad_x, min(vp_h, y + 24), "input", it["href"]))
                 y += 30
                 total_h += 30
@@ -2145,7 +2255,7 @@ class _LiteTab:
                 for i in range(0, min(len(txt), chunk_sz * 4), chunk_sz):
                     seg = txt[i : i + chunk_sz]
                     if -20 < y < vp_h:
-                        draw.text((pad_x, y), seg, fill=(31, 36, 48), font=f_body)
+                        _draw_lite_text(img, draw, (pad_x, y), seg, (31, 36, 48), f_body, 12)
                     y += 17
                     total_h += 17
         max_s = max(0, total_h - vp_h)
