@@ -738,17 +738,35 @@ class CompactHTMLFetcher:
         except Exception:
             ctx = ssl.create_default_context()
 
-        # Intercept Google/Bing/Yahoo search result URLs so users always get clickable real results + search box!
+        # Intercept Google/Bing/Yahoo search URLs AND Google homepage BEFORE network fetch
+        # (so datacenter/EU consent.google.com redirects on belmo.io never drop the search box!)
         if is_url:
             parsed_u = urllib.parse.urlparse(raw if raw.startswith(("http://", "https://")) else "https://" + raw)
             host_l = (parsed_u.hostname or "").lower()
-            path_l = (parsed_u.path or "").lower()
+            path_l = (parsed_u.path or "/").lower()
             if ("google." in host_l or "bing.com" in host_l or "search.yahoo." in host_l) and "/search" in path_l:
                 qs_u = urllib.parse.parse_qs(parsed_u.query)
                 q_val = (qs_u.get("q") or qs_u.get("p") or [""])[0].strip()
                 if q_val:
                     raw = q_val
                     is_url = False
+            elif "google." in host_l and path_l in ("", "/", "/webhp"):
+                final_g = raw if raw.startswith(("http://", "https://")) else "https://" + raw
+                g_html = (
+                    '<html><head><title>Google</title>'
+                    '<style>body{background:#ffffff;padding:12px;text-align:center;}</style></head>'
+                    '<body>'
+                    '<h1 style="color:#1a73e8;text-align:center;font-size:20px;">Google</h1>'
+                    '<input id="f1" type="text" placeholder="Google で検索または URL を入力" value="">'
+                    '<button onclick="form_submit:search://|f1">🔍 Google 検索</button>'
+                    '<hr>'
+                    '<a href="https://news.google.com/?hl=ja">ニュース</a>'
+                    '<a href="https://ja.wikipedia.org/wiki/">Wikipedia</a>'
+                    '<a href="https://www.yahoo.co.jp/">Yahoo! JAPAN</a>'
+                    '<a href="chrome://newtab">ホームへ戻る</a>'
+                    '</body></html>'
+                )
+                return final_g, "Google", g_html
 
         if not is_url:
             search_url = f"https://html.duckduckgo.com/html/?q={urllib.parse.quote(raw)}"
