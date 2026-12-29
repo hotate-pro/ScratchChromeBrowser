@@ -199,6 +199,9 @@ class _CompactHTMLParser(html.parser.HTMLParser):
         self._out: list[str] = []
         self._out_len = 0
         self._in_tag_stack: list[str] = []
+        self._block_tag = ""
+        self._block_buf: list[str] = []
+        self._block_oc = ""
         self._in_a = False
         self._a_href = ""
         self._a_text: list[str] = []
@@ -213,20 +216,38 @@ class _CompactHTMLParser(html.parser.HTMLParser):
         self._out.append(piece)
         self._out_len += len(piece)
 
+    def _flush_block(self) -> None:
+        if not self._block_tag:
+            return
+        txt = re.sub(r"\s+", " ", "".join(self._block_buf)).strip()
+        tag, oc = self._block_tag, self._block_oc
+        self._block_tag = ""
+        self._block_buf = []
+        self._block_oc = ""
+        if not txt:
+            return
+        if tag == "button":
+            if oc and len(oc) <= 80:
+                self._emit(f'<button onclick="{html_mod.escape(oc, quote=True)}">{html_mod.escape(txt[:60])}</button>')
+            else:
+                self._emit(f"<button>{html_mod.escape(txt[:60])}</button>")
+        elif tag in ("h1", "h2", "h3"):
+            self._emit(f"<{tag}>{html_mod.escape(txt[:100])}</{tag}>")
+        else:
+            self._emit(f"<p>{html_mod.escape(txt[:160])}</p>")
+        self._emitted_blocks += 1
+
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
         ad = {k.lower(): (v or "") for k, v in attrs}
         if t == "script":
-            # Keep only small inline scripts (no external src) so Scratch JS engine can execute them!
             if not ad.get("src", "").strip() and len(self._inline_scripts) < 2:
                 self._in_script = True
                 self._script_buf = []
             else:
                 self._skip += 1
             return
-        if t in ("style", "noscript", "svg", "iframe", "head", "nav", "footer"):
-            if t == "head":
-                return
+        if t in ("style", "noscript", "svg", "iframe", "footer"):
             self._skip += 1
             return
         if self._skip > 0:
@@ -236,26 +257,16 @@ class _CompactHTMLParser(html.parser.HTMLParser):
         elif t == "a":
             href = ad.get("href", "").strip()
             if href and not href.startswith(("javascript:", "mailto:", "#")):
+                self._flush_block()
                 abs_href = urllib.parse.urljoin(self.base_url, href)
                 self._in_a = True
                 self._a_href = abs_href
                 self._a_text = []
         elif t in ("h1", "h2", "h3", "p", "li", "button"):
-            self._in_tag_stack.append(t)
-            if t == "h1":
-                self._emit("<h1>")
-            elif t == "h2":
-                self._emit("<h2>")
-            elif t == "h3":
-                self._emit("<h3>")
-            elif t in ("p", "li"):
-                self._emit("<p>")
-            elif t == "button":
-                oc = ad.get("onclick", "").strip()
-                if oc and len(oc) <= 80:
-                    self._emit(f'<button onclick="{html_mod.escape(oc, quote=True)}">')
-                else:
-                    self._emit("<button>")
+            self._flush_block()
+            self._block_tag = t
+            self._block_buf = []
+            self._block_oc = ad.get("onclick", "").strip() if t == "button" else ""
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
@@ -269,7 +280,7 @@ class _CompactHTMLParser(html.parser.HTMLParser):
             elif self._skip > 0:
                 self._skip -= 1
             return
-        if t in ("style", "noscript", "svg", "iframe", "nav", "footer"):
+        if t in ("style", "noscript", "svg", "iframe", "footer"):
             if self._skip > 0:
                 self._skip -= 1
             return
@@ -284,16 +295,8 @@ class _CompactHTMLParser(html.parser.HTMLParser):
             self._in_a = False
             self._a_href = ""
             self._a_text = []
-        elif t in self._in_tag_stack:
-            while self._in_tag_stack:
-                popped = self._in_tag_stack.pop()
-                if popped in ("h1", "h2", "h3", "button"):
-                    self._emit(f"</{popped}>")
-                elif popped in ("p", "li"):
-                    self._emit("</p>")
-                self._emitted_blocks += 1
-                if popped == t:
-                    break
+        elif t == self._block_tag:
+            self._flush_block()
 
     def handle_data(self, data: str) -> None:
         if self._in_script:
@@ -310,12 +313,14 @@ class _CompactHTMLParser(html.parser.HTMLParser):
         if self._in_a:
             self._a_text.append(txt + " ")
             return
-        if self._in_tag_stack:
-            self._emit(html_mod.escape(txt[:160]))
-        elif self._emitted_blocks < 40:
-            self._emit(f"<p>{html_mod.escape(txt[:120])}</p>")
+        if self._block_tag:
+            self._block_buf.append(txt + " ")
+        elif self._emitted_blocks < 60:
+            self._emit(f"<p>{html_mod.escape(txt[:140])}</p>")
+            self._emitted_blocks += 1
 
     def build(self) -> tuple[str, str]:
+        self._flush_block()
         title = (self.title or self.base_url).strip()[:32]
         body = "".join(self._out)
         if not body:
@@ -372,7 +377,8 @@ class CompactHTMLFetcher:
     and hands parsing/CSS layout/JS execution/rendering off to Scratch itself!
     """
 
-    USER_AGENT = "Mozilla/5.0 (compatible; ScratchChrome/2.0; Scratch-First Bridge)"
+    USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    WIKI_USER_AGENT = "ScratchChrome/2.0 (https://github.com/hotate-pro/ScratchChromeBrowser)"
 
     def fetch_compact_html(self, query_or_url: str, max_chars: int = 2800) -> tuple[str, str, str]:
         """Returns `(resolved_url, title, compact_html)`."""
@@ -422,7 +428,15 @@ class CompactHTMLFetcher:
         url = raw if raw.startswith(("http://", "https://")) else "https://" + raw
         try:
             def _fetch_decoded(target_url: str) -> tuple[str, str]:
-                r = urllib.request.Request(target_url, headers={"User-Agent": self.USER_AGENT, "Accept-Language": "ja,en;q=0.8"})
+                ua = self.WIKI_USER_AGENT if "wikipedia.org" in target_url.lower() else self.USER_AGENT
+                r = urllib.request.Request(
+                    target_url,
+                    headers={
+                        "User-Agent": ua,
+                        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                        "Accept-Language": "ja,en-US;q=0.9,en;q=0.8",
+                    },
+                )
                 with urllib.request.urlopen(r, timeout=10, context=ctx) as resp:
                     ct = (resp.headers.get("Content-Type") or "").lower()
                     rb = resp.read(400_000)
@@ -637,18 +651,8 @@ class ScratchAttachBridge:
         return stats
 
     def build_dom_envelope(self, url: str, title: str, compact_html: str) -> tuple[int, str]:
-        meta_lines = [
-            "1",
-            "1",
-            url[:120],
-            "",
-            title[:18],
-            "", "", "", "", "",
-            "0",
-            "0",
-            f"Scratch描画: {title[:30]}",
-        ]
-        meta_d = encode_char_map_digits("\n".join(meta_lines), self.char_idx, max_chars=260)
+        # In Scratch-First DOM mode, META carries ONLY the URL so Scratch preserves all local tabs!
+        meta_d = encode_char_map_digits(url[:120], self.char_idx, max_chars=120)
         pal_d = "1000"
         body_d = encode_char_map_digits(compact_html, self.char_idx, max_chars=self.max_dom_chars)
         env = f"{len(pal_d):05d}{pal_d}{len(meta_d):05d}{meta_d}{body_d}"

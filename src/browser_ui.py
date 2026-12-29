@@ -634,9 +634,17 @@ def build_browser_ui(sp: TargetBuilder) -> None:
                 sp.call_proc("cloud_slice", [sp.var("CLD_ACC"), sp.var("CLD_HDR_P"), 5]),
                 sp.set_var("CLD_META_L", sp.add(sp.var("CLD_SUB"), 0)),
                 sp.change_var("CLD_HDR_P", 5),
-                sp.if_(sp.land(sp.gt(sp.var("CLD_META_L"), 0), sp.lnot(sp.eq(sp.var("CLD_KIND"), 4))), [
+                sp.if_(sp.gt(sp.var("CLD_META_L"), 0), [
                     sp.call_proc("cloud_slice", [sp.var("CLD_ACC"), sp.var("CLD_HDR_P"), sp.var("CLD_META_L")]),
-                    sp.call_proc("cloud_parse_meta", [sp.var("CLD_SUB")]),
+                    sp.if_else(sp.eq(sp.var("CLD_KIND"), 3), [
+                        # Scratch-First DOM mode: META is just CUR_URL (preserves all local Scratch tabs!)
+                        sp.call_proc("cloud_decode_res", [sp.var("CLD_SUB")]),
+                        sp.set_var("CUR_URL", sp.var("DEC_OUT")),
+                    ], [
+                        sp.if_(sp.lnot(sp.eq(sp.var("CLD_KIND"), 4)), [
+                            sp.call_proc("cloud_parse_meta", [sp.var("CLD_SUB")]),
+                        ]),
+                    ]),
                 ]),
                 sp.change_var("CLD_HDR_P", sp.var("CLD_META_L")),
                 sp.call_proc("cloud_slice", [sp.var("CLD_ACC"), sp.var("CLD_HDR_P"), sp.add(sp.sub(sp.length(sp.var("CLD_ACC")), sp.var("CLD_HDR_P")), 1)]),
