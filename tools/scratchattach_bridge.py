@@ -762,7 +762,7 @@ class _DDGResultParser(html.parser.HTMLParser):
         if tag.lower() == "a":
             ad = {k.lower(): (v or "") for k, v in attrs}
             cls = ad.get("class", "")
-            if "result__a" in cls:
+            if "result__a" in cls or "result-link" in cls:
                 self._in_res = True
                 href = ad.get("href", "")
                 if "uddg=" in href:
@@ -826,9 +826,61 @@ class CompactHTMLFetcher:
         final_url, title, compact_html, _ = self.fetch_compact_html_with_raw(query_or_url, max_chars=max_chars)
         return final_url, title, compact_html
 
-    def _fetch_uncached(self, raw: str, max_chars: int = 12000) -> tuple[str, str, str, str]:
+    def _search_web_results(self, query: str, ctx: ssl.SSLContext, max_results: int = 8) -> list[tuple[str, str]]:
+        """Query DuckDuckGo HTML -> DuckDuckGo Lite -> Japanese Wikipedia OpenSearch API."""
+        q_enc = urllib.parse.quote(query)
+        headers = {
+            "User-Agent": self.USER_AGENT,
+            "Accept-Language": "ja,en;q=0.9",
+        }
+        # 1. DuckDuckGo HTML
+        for ddg_url in (
+            f"https://html.duckduckgo.com/html/?q={q_enc}",
+            f"https://lite.duckduckgo.com/lite/?q={q_enc}",
+        ):
+            try:
+                req = urllib.request.Request(ddg_url, headers=headers)
+                with urllib.request.urlopen(req, timeout=8, context=ctx) as resp:
+                    text = resp.read(300_000).decode("utf-8", errors="replace")
+                ddg = _DDGResultParser(max_results=max_results)
+                ddg.feed(text)
+                if ddg.results:
+                    return ddg.results
+            except Exception:
+                continue
+        # 2. Japanese Wikipedia OpenSearch API fallback (datacenter-friendly, zero CAPTCHA)
+        try:
+            wiki_url = f"https://ja.wikipedia.org/w/api.php?action=opensearch&search={q_enc}&limit={max_results}&format=json"
+            req = urllib.request.Request(wiki_url, headers={"User-Agent": self.WIKI_USER_AGENT})
+            with urllib.request.urlopen(req, timeout=8, context=ctx) as resp:
+                data = json.loads(resp.read(150_000).decode("utf-8", errors="replace"))
+            if isinstance(data, list) and len(data) >= 4:
+                titles, urls = data[1], data[3]
+                out = [(str(t)[:48], str(u)) for t, u in zip(titles, urls) if str(u).startswith(("http://", "https://"))]
+                if out:
+                    return out[:max_results]
+        except Exception:
+            pass
+        return []
 
-        is_url = raw.startswith(("http://", "https://")) or ("." in raw and " " not in raw)
+    def _fetch_uncached(self, raw: str, max_chars: int = 12000) -> tuple[str, str, str, str]:
+        raw = (raw or "").strip()
+        if raw.startswith(("MHTML_FB1", "MHTML_V")):
+            hint_html = (
+                "<html><head><title>MHTML読込案内</title></head>"
+                "<body><h1>MHTML データです</h1>"
+                "<p>アドレスバーではなく、MHTMLインポートボタン（chrome://mhtml）から読み込んでください。</p>"
+                "<a href=\"chrome://newtab\">ホームへ戻る</a></body></html>"
+            )
+            return "chrome://mhtml", "MHTML読込案内", hint_html, hint_html
+
+        is_url = True
+        if raw.lower().startswith("search://"):
+            raw = urllib.parse.unquote(raw[9:]).strip()
+            is_url = False
+        else:
+            is_url = raw.startswith(("http://", "https://")) or ("." in raw and " " not in raw)
+
         try:
             import certifi
             ctx = ssl.create_default_context(cafile=certifi.where())
@@ -868,13 +920,9 @@ class CompactHTMLFetcher:
         if not is_url:
             search_url = f"https://html.duckduckgo.com/html/?q={urllib.parse.quote(raw)}"
             try:
-                req = urllib.request.Request(search_url, headers={"User-Agent": self.USER_AGENT})
-                with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
-                    text = resp.read(300_000).decode("utf-8", errors="replace")
-                ddg = _DDGResultParser(max_results=8)
-                ddg.feed(text)
+                results = self._search_web_results(raw, ctx, max_results=8)
                 cards = []
-                for r_title, r_href in ddg.results:
+                for r_title, r_href in results:
                     cards.append(
                         f'<div style="background:#f8fbff;border:1px solid #d8e0ed;border-radius:6px;padding:6px;margin:4px;">'
                         f'<a href="{html_mod.escape(r_href, quote=True)}">{html_mod.escape(r_title)}</a>'
@@ -1428,33 +1476,49 @@ class ScratchAttachBridge:
 
     def _run_cmd_and_push(self, cmd: str) -> None:
         with self._cmd_lock:
-            print(f"[scratchattach] CMD: {cmd[:80]}")
-            if cmd == "HELLO":
-                # Keep Scratch's native local chrome://newtab intact in auto/dom mode!
-                self.transport.set_var("PING", "2")
-                if self.render_mode in ("dl", "fb") and self.pool is not None:
-                    self.push_current_view()
-                return
-            if cmd.startswith("FETCH:"):
-                # JS external network proxy works in ALL modes!
-                self.push_fetch_response(cmd[6:].strip())
-                return
-            if self.render_mode == "dom":
-                if cmd.startswith("NAV:"):
-                    self.push_dom_url(cmd[4:].strip())
-                return
-            if self.render_mode == "auto":
-                if cmd.startswith("NAV:"):
-                    self.push_auto_url(cmd[4:].strip())
+            try:
+                print(f"[scratchattach] CMD: {cmd[:80]}")
+                if cmd == "HELLO":
+                    # Keep Scratch's native local chrome://newtab intact in auto/dom mode!
+                    self.transport.set_var("PING", "2")
+                    if self.render_mode in ("dl", "fb") and self.pool is not None:
+                        self.push_current_view()
                     return
-                if self._active_v8 and self.pool is not None:
-                    self._v8_last_used = time.monotonic()
+                if cmd.startswith("FETCH:"):
+                    # JS external network proxy works in ALL modes!
+                    self.push_fetch_response(cmd[6:].strip())
+                    return
+                if self.render_mode == "dom":
+                    if cmd.startswith("NAV:"):
+                        self.push_dom_url(cmd[4:].strip())
+                    return
+                if self.render_mode == "auto":
+                    if cmd.startswith("NAV:"):
+                        self.push_auto_url(cmd[4:].strip())
+                        return
+                    if self._active_v8 and self.pool is not None:
+                        self._v8_last_used = time.monotonic()
+                        self.pool.execute_command(cmd)
+                        self.push_current_view(mode_override="dl")
+                    return
+                if self.pool is not None:
                     self.pool.execute_command(cmd)
-                    self.push_current_view(mode_override="dl")
-                return
-            if self.pool is not None:
-                self.pool.execute_command(cmd)
-                self.push_current_view()
+                    self.push_current_view()
+            except Exception as exc:
+                import traceback
+                print(f"[scratchattach] ERROR handling CMD {cmd[:60]!r}: {exc}")
+                traceback.print_exc()
+                try:
+                    err_html = (
+                        f"<html><head><title>通信エラー</title></head>"
+                        f"<body><h1>処理中にエラーが発生しました</h1>"
+                        f"<p>{html_mod.escape(str(exc)[:140])}</p>"
+                        f"<a href=\"chrome://newtab\">ホームへ戻る</a></body></html>"
+                    )
+                    kind, env = self.build_dom_envelope("chrome://error", "通信エラー", err_html)
+                    self._send_envelope(kind, env, label="DOM error")
+                except Exception:
+                    pass
 
     def push_current_view(self, mode_override: str | None = None) -> dict[str, Any]:
         if self.pool is None:

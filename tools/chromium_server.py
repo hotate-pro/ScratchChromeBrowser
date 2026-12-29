@@ -1956,7 +1956,67 @@ class _LiteTab:
         self.scroll_pos = 0
         self.scroll_max = 1000 if len(self.items) > 10 else 0
 
+    def _lite_search_html(self, query: str, ctx: Any) -> str:
+        """Fetch search results via DuckDuckGo HTML -> Lite -> Japanese Wikipedia OpenSearch."""
+        q_enc = urllib.parse.quote(query)
+        ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        wiki_ua = "ScratchChrome/2.0 (https://github.com/hotate-pro/ScratchChromeBrowser)"
+        results: list[tuple[str, str]] = []
+        for ddg_url in (
+            f"https://html.duckduckgo.com/html/?q={q_enc}",
+            f"https://lite.duckduckgo.com/lite/?q={q_enc}",
+        ):
+            try:
+                req = urllib.request.Request(ddg_url, headers={"User-Agent": ua, "Accept-Language": "ja,en;q=0.9"})
+                with urllib.request.urlopen(req, timeout=8.0, context=ctx) as resp:
+                    text = resp.read(300_000).decode("utf-8", errors="replace")
+                for m in re.finditer(r'<a[^>]+class="[^"]*(?:result__a|result-link)[^"]*"[^>]+href="([^"]+)"[^>]*>(.*?)</a>', text, re.S | re.I):
+                    href = html_mod.unescape(m.group(1))
+                    if "uddg=" in href:
+                        qs = urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
+                        if qs.get("uddg"):
+                            href = qs["uddg"][0]
+                    title_t = re.sub(r"\s+", " ", html_mod.unescape(re.sub(r"<[^>]+>", "", m.group(2)))).strip()
+                    if title_t and href.startswith(("http://", "https://")) and len(results) < 8:
+                        results.append((title_t[:48], href))
+                if results:
+                    break
+            except Exception:
+                continue
+        if not results:
+            try:
+                wiki_url = f"https://ja.wikipedia.org/w/api.php?action=opensearch&search={q_enc}&limit=8&format=json"
+                req = urllib.request.Request(wiki_url, headers={"User-Agent": wiki_ua})
+                with urllib.request.urlopen(req, timeout=8.0, context=ctx) as resp:
+                    data = json.loads(resp.read(150_000).decode("utf-8", errors="replace"))
+                if isinstance(data, list) and len(data) >= 4:
+                    for t_item, u_item in zip(data[1], data[3]):
+                        if str(u_item).startswith(("http://", "https://")):
+                            results.append((str(t_item)[:48], str(u_item)))
+            except Exception:
+                pass
+        items_html = "".join(
+            f'<p><a href="{html_mod.escape(h, quote=True)}">{html_mod.escape(t)}</a></p>'
+            for t, h in results
+        ) or "<p>検索結果が見つかりませんでした。</p>"
+        q_esc = html_mod.escape(query, quote=True)
+        return (
+            f"<html><head><title>検索: {html_mod.escape(query[:18])}</title></head>"
+            f"<body><h1>検索結果: {html_mod.escape(query[:24])}</h1>"
+            f'<input type="text" placeholder="検索語を入力..." value="{q_esc}">'
+            f"<button>🔍 再検索</button>"
+            f"{items_html}"
+            f"<a href='chrome://newtab'>新しいタブへ戻る</a></body></html>"
+        )
+
     def navigate(self, url: str, wait_sec: float = 0.0, push_hist: bool = True) -> None:
+        import ssl as _ssl
+        try:
+            import certifi as _certifi
+            ctx = _ssl.create_default_context(cafile=_certifi.where())
+        except Exception:
+            ctx = _ssl.create_default_context()
+
         self.prompt_state = ""
         self.active_input_key = ""
         raw = url.strip() or "chrome://newtab"
@@ -1966,27 +2026,60 @@ class _LiteTab:
         elif raw.lower() == "chrome://mhtml":
             self._load_html("<title>MHTML読込</title><h1>MHTML読込</h1><p>変換機または .txt ボタンから読み込めます。</p>", "chrome://mhtml")
         else:
-            target = raw
-            if not target.startswith(("http://", "https://")):
-                if "." in target and " " not in target:
-                    target = "https://" + target
-                else:
-                    target = f"https://www.google.com/search?hl=ja&q={urllib.parse.quote(target)}"
-            try:
-                req = urllib.request.Request(target, headers={"User-Agent": "ScratchChrome/2.0 (Lite)"})
-                with urllib.request.urlopen(req, timeout=8.0) as resp:
-                    ctype = resp.headers.get("Content-Type", "")
-                    body = resp.read(512_000)
-                m = re.search(r"charset=([\w\-]+)", ctype, re.I)
-                enc = m.group(1) if m else "utf-8"
-                text = body.decode(enc, errors="replace")
-                self._load_html(text, target)
-            except Exception as exc:
-                self._load_html(
-                    f"<title>読込エラー</title><h1>ページを開けませんでした</h1><p>{html_mod.escape(target)}</p>"
-                    f"<p>{html_mod.escape(str(exc))}</p><a href='chrome://newtab'>新しいタブへ戻る</a>",
-                    target,
-                )
+            search_query: str | None = None
+            if raw.lower().startswith("search://"):
+                search_query = urllib.parse.unquote(raw[9:]).strip()
+            elif not raw.startswith(("http://", "https://")) and not ("." in raw and " " not in raw):
+                search_query = raw
+
+            if search_query is None:
+                target = raw if raw.startswith(("http://", "https://")) else "https://" + raw
+                parsed_u = urllib.parse.urlparse(target)
+                host_l = (parsed_u.hostname or "").lower()
+                path_l = (parsed_u.path or "/").lower()
+                if ("google." in host_l or "bing.com" in host_l or "search.yahoo." in host_l) and "/search" in path_l:
+                    qs_u = urllib.parse.parse_qs(parsed_u.query)
+                    q_val = (qs_u.get("q") or qs_u.get("p") or [""])[0].strip()
+                    if q_val:
+                        search_query = q_val
+                elif "google." in host_l and path_l in ("", "/", "/webhp"):
+                    g_html = (
+                        "<html><head><title>Google</title></head>"
+                        "<body><h1>Google</h1>"
+                        '<input type="text" placeholder="Google で検索...">'
+                        "<button>🔍 Google 検索</button>"
+                        "<a href='https://news.google.com/?hl=ja'>ニュース</a>"
+                        "<a href='https://ja.wikipedia.org/wiki/'>Wikipedia</a>"
+                        "<a href='https://www.yahoo.co.jp/'>Yahoo! JAPAN</a>"
+                        "<a href='chrome://newtab'>新しいタブへ戻る</a></body></html>"
+                    )
+                    self._load_html(g_html, target)
+                    if push_hist:
+                        self.history = self.history[: self.hist_idx + 1]
+                        self.history.append(self.url)
+                        self.hist_idx = len(self.history) - 1
+                    return
+
+            if search_query is not None:
+                s_html = self._lite_search_html(search_query, ctx)
+                self._load_html(s_html, f"search://{urllib.parse.quote(search_query)}")
+            else:
+                target = raw if raw.startswith(("http://", "https://")) else "https://" + raw
+                try:
+                    req = urllib.request.Request(target, headers={"User-Agent": "ScratchChrome/2.0 (Lite)"})
+                    with urllib.request.urlopen(req, timeout=8.0, context=ctx) as resp:
+                        ctype = resp.headers.get("Content-Type", "")
+                        body = resp.read(512_000)
+                    m = re.search(r"charset=([\w\-]+)", ctype, re.I)
+                    enc = m.group(1) if m else "utf-8"
+                    text = body.decode(enc, errors="replace")
+                    self._load_html(text, target)
+                except Exception as exc:
+                    self._load_html(
+                        f"<title>読込エラー</title><h1>ページを開けませんでした</h1><p>{html_mod.escape(target)}</p>"
+                        f"<p>{html_mod.escape(str(exc))}</p><a href='chrome://newtab'>新しいタブへ戻る</a>",
+                        target,
+                    )
         if push_hist:
             self.history = self.history[: self.hist_idx + 1]
             self.history.append(self.url)
