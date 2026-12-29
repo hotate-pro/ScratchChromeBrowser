@@ -86,6 +86,7 @@ def build_browser_ui(sp: TargetBuilder) -> None:
         "SB_DRAG", "SB_PCT", "SB_TRACK_TOP", "SB_TRACK_H", "SB_POS_PCT",
         "NAV_RAW", "NAV_NORM", "SRCH_I", "SRCH_HITS", "SRCH_Q", "SRCH_M", "SRCH_TMP",
         "CUSTOM_HTML", "RAW_TRIM", "RAW_I", "RAW_L",
+        "FS_P", "FS_L", "FS_URL", "FS_ID", "FS_VAL", "FS_NI",
     ):
         st.add_var(v, 0)
 
@@ -1351,12 +1352,48 @@ def build_browser_ui(sp: TargetBuilder) -> None:
                                                             sp.call_proc("js_console_log", ["INFO", "CUSTOM_HTMLをMHTML_IMPORTへ出力"]),
                                                             sp.set_var("DIRTY", 1),
                                                         ], [
-                                                            sp.call_proc("js_call_onclick", [sp.var("GSTR")]),
-                                                            sp.if_(sp.eq(sp.var("JS_NEEDS_RELOAD_HTML"), 1), [
-                                                                sp.set_var("JS_NEEDS_RELOAD_HTML", 0),
-                                                                sp.call_proc("dom_parse_html", [sp.var("JS_CUSTOM_HTML")]),
+                                                            sp.if_else(sp.contains(sp.var("GSTR"), "form_submit:"), [
+                                                                # Format: form_submit:<url_prefix>|<input_id>
+                                                                sp.set_var("FS_URL", ""),
+                                                                sp.set_var("FS_ID", ""),
+                                                                sp.set_var("FS_L", sp.length(sp.var("GSTR"))),
+                                                                sp.set_var("FS_P", 13),
+                                                                sp.repeat_until(sp.lor(sp.gt(sp.var("FS_P"), sp.var("FS_L")), sp.eq(sp.letter_of(sp.var("FS_P"), sp.var("GSTR")), "|")), [
+                                                                    sp.set_var("FS_URL", sp.join(sp.var("FS_URL"), sp.letter_of(sp.var("FS_P"), sp.var("GSTR")))),
+                                                                    sp.change_var("FS_P", 1),
+                                                                ]),
+                                                                sp.change_var("FS_P", 1),
+                                                                sp.repeat_until(sp.gt(sp.var("FS_P"), sp.var("FS_L")), [
+                                                                    sp.set_var("FS_ID", sp.join(sp.var("FS_ID"), sp.letter_of(sp.var("FS_P"), sp.var("GSTR")))),
+                                                                    sp.change_var("FS_P", 1),
+                                                                ]),
+                                                                sp.set_var("FS_VAL", ""),
+                                                                sp.set_var("FS_NI", sp.item_num_of("DOM_ID", sp.var("FS_ID"))),
+                                                                sp.if_(sp.gt(sp.var("FS_NI"), 0), [
+                                                                    sp.set_var("FS_VAL", sp.item_of("DOM_VAL", sp.var("FS_NI"))),
+                                                                ]),
+                                                                sp.if_(sp.lt(sp.length(sp.var("FS_VAL")), 1), [
+                                                                    sp.ask_and_wait("検索語・入力値を入力:"),
+                                                                    sp.set_var("FS_VAL", sp.answer()),
+                                                                    sp.if_(sp.gt(sp.var("FS_NI"), 0), [
+                                                                        sp.list_replace("DOM_VAL", sp.var("FS_NI"), sp.var("FS_VAL")),
+                                                                    ]),
+                                                                ]),
+                                                                sp.if_(sp.gt(sp.length(sp.var("FS_VAL")), 0), [
+                                                                    sp.if_else(sp.eq(sp.var("FS_URL"), "search://"), [
+                                                                        sp.call_proc("browser_navigate_input", [sp.var("FS_VAL")]),
+                                                                    ], [
+                                                                        sp.call_proc("browser_navigate_input", [sp.join(sp.var("FS_URL"), sp.var("FS_VAL"))]),
+                                                                    ]),
+                                                                ]),
+                                                            ], [
+                                                                sp.call_proc("js_call_onclick", [sp.var("GSTR")]),
+                                                                sp.if_(sp.eq(sp.var("JS_NEEDS_RELOAD_HTML"), 1), [
+                                                                    sp.set_var("JS_NEEDS_RELOAD_HTML", 0),
+                                                                    sp.call_proc("dom_parse_html", [sp.var("JS_CUSTOM_HTML")]),
+                                                                ]),
+                                                                sp.set_var("DIRTY", 1),
                                                             ]),
-                                                            sp.set_var("DIRTY", 1),
                                                         ]),
                                                     ]),
                                                 ]),

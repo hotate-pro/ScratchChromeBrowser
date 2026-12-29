@@ -230,8 +230,74 @@ def _fetch_image_data_px(img_url: str, ctx: ssl.SSLContext, ua: str, max_w: int 
         return None
 
 
+_BOILERPLATE_TEXTS = {
+    "skip to content", "コンテンツにスキップ", "メインメニュー", "ナビゲーションに移動",
+    "検索に移動", "main menu", "navigation menu", "toggle navigation",
+}
+
+
+def _sanitize_style_block(raw_css: str) -> str:
+    """Strip display:none, visibility:hidden, opacity:0, @rules, and var(--...) so sites never blank out."""
+    css = re.sub(r"/\*.*?\*/", "", raw_css, flags=re.S)
+    css = re.sub(r"@[a-zA-Z\-]+[^{;]*(\{[^{}]*(\{[^{}]*\}[^{}]*)*\}|;)", "", css)
+    safe_rules: list[str] = []
+    for m in re.finditer(r"([^{}]+)\{([^{}]+)\}", css):
+        sel = re.sub(r"\s+", " ", m.group(1)).strip()
+        if not sel or sel.startswith(":"):
+            continue
+        decls: list[str] = []
+        for part in m.group(2).split(";"):
+            if ":" not in part:
+                continue
+            k, v = part.split(":", 1)
+            kl, vl = k.strip().lower(), v.strip()
+            if kl not in _ALLOWED_CSS_PROPS:
+                continue
+            if "var(" in vl.lower() or "url(" in vl.lower():
+                continue
+            if kl == "display" and vl.lower() == "none":
+                continue
+            if kl in ("visibility", "opacity") and vl.lower() in ("hidden", "0"):
+                continue
+            decls.append(f"{kl}:{vl}")
+        if decls:
+            safe_rules.append(f"{sel}{{{';'.join(decls)}}}")
+    out = "".join(safe_rules)
+    return out[:360]
+
+
+def _extract_main_html(html_text: str) -> str:
+    """For heavy modern sites (GitHub, Wikipedia, news), prioritize main article content over nav menus."""
+    # Extract <title> so it's never lost when slicing to <main>/<article>
+    m_title = re.search(r"<title[^>]*>.*?</title>", html_text, flags=re.S | re.I)
+    title_tag = m_title.group(0) if m_title else ""
+    # Extract first <form> containing a text/search input or textarea so site search stays usable
+    search_form = ""
+    for fm in re.finditer(r"<form\b[^>]*>.*?</form>", html_text, flags=re.S | re.I):
+        fhtml = fm.group(0)
+        if re.search(r'(type=["\']?(search|text)|name=["\']?(q|query|search|s|p|keyword)["\']?|<textarea)', fhtml, flags=re.I):
+            if len(fhtml) <= 4500:
+                search_form = fhtml
+                break
+    # Pick best main content container
+    for pat in (
+        r"<article\b[^>]*>.*?</article>",
+        r"<main\b[^>]*>.*?</main>",
+        r'<div[^>]+id=["\'](?:mw-content-text|readme|main-content|content)["\'][^>]*>.*?</div>\s*(?:</div>|</main>|<!--)',
+    ):
+        m = re.search(pat, html_text, flags=re.S | re.I)
+        if m and len(m.group(0)) >= 200:
+            return f"<html><head>{title_tag}</head><body>{search_form}{m.group(0)}</body></html>"
+    return html_text
+
+
+def _is_search_form_url(url: str) -> bool:
+    u = url.lower()
+    return any(h in u for h in ("google.com/search", "google.co.jp/search", "bing.com/search", "search.yahoo.co.jp/search", "duckduckgo.com"))
+
+
 class _CompactHTMLParser(html.parser.HTMLParser):
-    """Converts any real-world webpage into clean, styled HTML (with real images!) for Scratch's native engine."""
+    """Converts any real-world webpage into clean, interactive HTML (forms, inputs, tables, images!) for Scratch."""
 
     def __init__(
         self,
@@ -262,15 +328,36 @@ class _CompactHTMLParser(html.parser.HTMLParser):
         self._a_href = ""
         self._a_text: list[str] = []
         self._emitted_blocks = 0
+        self._seen_texts: set[str] = set()
         self._in_script = False
         self._script_buf: list[str] = []
         self._inline_scripts: list[str] = []
+        # Form/input tracking for interactive search & submit in Scratch!
+        self._form_seq = 0
+        self._in_form = False
+        self._form_action = ""
+        self._form_input_id = ""
+        self._form_param = "q"
+        self._form_submitted = False
+        self._in_textarea = False
+        self._ta_id = ""
+        self._ta_placeholder = ""
+        self._ta_buf: list[str] = []
+        self._in_pre = False
+        self._pre_buf: list[str] = []
 
     def _emit(self, piece: str) -> None:
         if not piece or self._out_len >= self.max_chars:
             return
         self._out.append(piece)
         self._out_len += len(piece)
+
+    def _form_submit_prefix(self) -> str:
+        act = self._form_action or self.base_url
+        if _is_search_form_url(act) or _is_search_form_url(self.base_url):
+            return "search://"
+        sep = "&" if "?" in act else "?"
+        return f"{act}{sep}{self._form_param}="
 
     def _flush_block(self) -> None:
         if not self._block_tag:
@@ -283,14 +370,25 @@ class _CompactHTMLParser(html.parser.HTMLParser):
         self._block_style = ""
         if not txt:
             return
+        tl = txt.lower()
+        if tl in _BOILERPLATE_TEXTS:
+            return
+        if tl in self._seen_texts and len(txt) < 40 and tag != "button":
+            return
+        self._seen_texts.add(tl)
         style_attr = f' style="{html_mod.escape(sty, quote=True)}"' if sty else ""
         if tag == "button":
-            if oc and len(oc) <= 80:
+            if self._in_form and self._form_input_id and (not oc or "submit" in oc.lower()):
+                oc = f"form_submit:{self._form_submit_prefix()}|{self._form_input_id}"
+                self._form_submitted = True
+            if oc and len(oc) <= 120:
                 self._emit(f'<button onclick="{html_mod.escape(oc, quote=True)}"{style_attr}>{html_mod.escape(txt[:60])}</button>')
             else:
                 self._emit(f"<button{style_attr}>{html_mod.escape(txt[:60])}</button>")
         elif tag in ("h1", "h2", "h3"):
             self._emit(f"<{tag}{style_attr}>{html_mod.escape(txt[:100])}</{tag}>")
+        elif tag in ("th", "td"):
+            self._emit(f"<{tag}>{html_mod.escape(txt[:60])}</{tag}>")
         else:
             self._emit(f"<p{style_attr}>{html_mod.escape(txt[:160])}</p>")
         self._emitted_blocks += 1
@@ -324,6 +422,70 @@ class _CompactHTMLParser(html.parser.HTMLParser):
                         self.body_bg = p.split(":", 1)[1].strip()
         elif t == "title":
             self._in_title = True
+        elif t == "form":
+            self._flush_block()
+            self._in_form = True
+            raw_act = ad.get("action", "").strip()
+            self._form_action = urllib.parse.urljoin(self.base_url, raw_act) if raw_act else self.base_url
+            self._form_input_id = ""
+            self._form_param = "q"
+            self._form_submitted = False
+        elif t == "textarea":
+            self._flush_block()
+            self._form_seq += 1
+            self._in_textarea = True
+            self._ta_id = ad.get("id", "").strip() or f"f{self._form_seq}"
+            nm = ad.get("name", "").strip()
+            if self._in_form and nm:
+                self._form_param = nm
+            self._ta_placeholder = ad.get("placeholder", "") or ad.get("title", "") or ad.get("aria-label", "") or "入力..."
+            self._ta_buf = []
+            if self._in_form and not self._form_input_id:
+                self._form_input_id = self._ta_id
+        elif t == "input":
+            itype = (ad.get("type", "text") or "text").strip().lower()
+            if itype == "hidden":
+                return
+            self._flush_block()
+            if itype in ("submit", "button"):
+                lbl = ad.get("value", "").strip() or ad.get("aria-label", "").strip() or "検索 / 送信"
+                if self._in_form and self._form_input_id:
+                    oc = f"form_submit:{self._form_submit_prefix()}|{self._form_input_id}"
+                    self._form_submitted = True
+                    self._emit(f'<button onclick="{html_mod.escape(oc, quote=True)}">{html_mod.escape(lbl[:40])}</button>')
+                else:
+                    self._emit(f"<button>{html_mod.escape(lbl[:40])}</button>")
+            elif itype in ("text", "search", "url", "email", "password", "number"):
+                self._form_seq += 1
+                fid = ad.get("id", "").strip() or f"f{self._form_seq}"
+                nm = ad.get("name", "").strip()
+                if self._in_form and nm and not self._form_input_id:
+                    self._form_param = nm
+                if self._in_form and not self._form_input_id:
+                    self._form_input_id = fid
+                ph = ad.get("placeholder", "") or ad.get("title", "") or ad.get("aria-label", "") or "検索・入力..."
+                val = ad.get("value", "")
+                self._emit(
+                    f'<input id="{html_mod.escape(fid, quote=True)}" type="text" '
+                    f'placeholder="{html_mod.escape(ph[:40], quote=True)}" '
+                    f'value="{html_mod.escape(val[:60], quote=True)}">'
+                )
+            elif itype in ("checkbox", "radio"):
+                chk = " checked" if "checked" in ad else ""
+                self._emit(f'<input type="{itype}"{chk}>')
+        elif t == "hr":
+            self._flush_block()
+            self._emit("<hr>")
+        elif t == "pre":
+            self._flush_block()
+            self._in_pre = True
+            self._pre_buf = []
+        elif t == "table":
+            self._flush_block()
+            self._emit("<table>")
+        elif t == "tr":
+            self._flush_block()
+            self._emit("<tr>")
         elif t == "img":
             src = ad.get("src", "").strip()
             if src and self.image_fetcher and self.images_added < self.max_images and not src.startswith("data:"):
@@ -346,9 +508,9 @@ class _CompactHTMLParser(html.parser.HTMLParser):
                 self._in_a = True
                 self._a_href = abs_href
                 self._a_text = []
-        elif t in ("h1", "h2", "h3", "p", "li", "button"):
+        elif t in ("h1", "h2", "h3", "p", "li", "button", "th", "td", "summary"):
             self._flush_block()
-            self._block_tag = t
+            self._block_tag = t if t != "summary" else "h3"
             self._block_buf = []
             self._block_oc = ad.get("onclick", "").strip() if t == "button" else ""
             sty = _sanitize_inline_style(ad.get("style", ""))
@@ -380,6 +542,31 @@ class _CompactHTMLParser(html.parser.HTMLParser):
             return
         if t == "title":
             self._in_title = False
+        elif t == "textarea" and self._in_textarea:
+            val = re.sub(r"\s+", " ", "".join(self._ta_buf)).strip()
+            self._emit(
+                f'<input id="{html_mod.escape(self._ta_id, quote=True)}" type="text" '
+                f'placeholder="{html_mod.escape(self._ta_placeholder[:40], quote=True)}" '
+                f'value="{html_mod.escape(val[:60], quote=True)}">'
+            )
+            self._in_textarea = False
+        elif t == "form" and self._in_form:
+            self._flush_block()
+            if self._form_input_id and not self._form_submitted:
+                oc = f"form_submit:{self._form_submit_prefix()}|{self._form_input_id}"
+                self._emit(f'<button onclick="{html_mod.escape(oc, quote=True)}">🔍 検索 / 送信</button>')
+            self._in_form = False
+        elif t == "pre" and self._in_pre:
+            code = re.sub(r"\s+", " ", "".join(self._pre_buf)).strip()
+            if code:
+                self._emit(f'<p style="background:#f1f5f9;border:1px solid #cbd5e1;padding:4px;">{html_mod.escape(code[:180])}</p>')
+            self._in_pre = False
+        elif t == "table":
+            self._flush_block()
+            self._emit("</table>")
+        elif t == "tr":
+            self._flush_block()
+            self._emit("</tr>")
         elif t == "a" and self._in_a:
             txt = re.sub(r"\s+", " ", "".join(self._a_text)).strip()
             if txt and self._a_href:
@@ -387,7 +574,7 @@ class _CompactHTMLParser(html.parser.HTMLParser):
             self._in_a = False
             self._a_href = ""
             self._a_text = []
-        elif t == self._block_tag:
+        elif t == self._block_tag or (t == "summary" and self._block_tag == "h3"):
             self._flush_block()
 
     def handle_data(self, data: str) -> None:
@@ -395,10 +582,16 @@ class _CompactHTMLParser(html.parser.HTMLParser):
             self._script_buf.append(data)
             return
         if self._in_style:
-            if sum(len(s) for s in self._style_buf) < 420:
+            if sum(len(s) for s in self._style_buf) < 1200:
                 self._style_buf.append(data)
             return
         if self._skip > 0:
+            return
+        if self._in_textarea:
+            self._ta_buf.append(data)
+            return
+        if self._in_pre:
+            self._pre_buf.append(data)
             return
         txt = re.sub(r"\s+", " ", data).strip()
         if not txt:
@@ -412,6 +605,8 @@ class _CompactHTMLParser(html.parser.HTMLParser):
         if self._block_tag:
             self._block_buf.append(txt + " ")
         elif self._emitted_blocks < 60:
+            if txt.lower() in _BOILERPLATE_TEXTS:
+                return
             self._emit(f"<p>{html_mod.escape(txt[:140])}</p>")
             self._emitted_blocks += 1
 
@@ -423,12 +618,9 @@ class _CompactHTMLParser(html.parser.HTMLParser):
             body = "<p>表示できるテキストがありませんでした。</p>"
         scripts_html = "".join(f"<script>{sc}</script>" for sc in self._inline_scripts)
         css_extra = ""
-        if self.body_bg:
+        if self.body_bg and "var(" not in self.body_bg.lower():
             css_extra += f"body{{background:{self.body_bg};padding:4px;}}"
-        raw_css = re.sub(r"/\*.*?\*/", "", "".join(self._style_buf), flags=re.S)
-        raw_css = re.sub(r"\s+", " ", raw_css).strip()
-        if raw_css and len(raw_css) <= 320 and "@" not in raw_css:
-            css_extra += raw_css
+        css_extra += _sanitize_style_block("".join(self._style_buf))
         style_tag = f"<style>{css_extra}</style>" if css_extra else ""
         html_out = (
             f"<html><head><title>{html_mod.escape(title)}</title>{style_tag}</head>"
@@ -497,13 +689,25 @@ class CompactHTMLFetcher:
         except Exception:
             ctx = ssl.create_default_context()
 
+        # Intercept Google/Bing/Yahoo search result URLs so users always get clickable real results + search box!
+        if is_url:
+            parsed_u = urllib.parse.urlparse(raw if raw.startswith(("http://", "https://")) else "https://" + raw)
+            host_l = (parsed_u.hostname or "").lower()
+            path_l = (parsed_u.path or "").lower()
+            if ("google." in host_l or "bing.com" in host_l or "search.yahoo." in host_l) and "/search" in path_l:
+                qs_u = urllib.parse.parse_qs(parsed_u.query)
+                q_val = (qs_u.get("q") or qs_u.get("p") or [""])[0].strip()
+                if q_val:
+                    raw = q_val
+                    is_url = False
+
         if not is_url:
             search_url = f"https://html.duckduckgo.com/html/?q={urllib.parse.quote(raw)}"
             try:
                 req = urllib.request.Request(search_url, headers={"User-Agent": self.USER_AGENT})
                 with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
                     text = resp.read(300_000).decode("utf-8", errors="replace")
-                ddg = _DDGResultParser(max_results=6)
+                ddg = _DDGResultParser(max_results=8)
                 ddg.feed(text)
                 cards = []
                 for r_title, r_href in ddg.results:
@@ -514,11 +718,15 @@ class CompactHTMLFetcher:
                     )
                 if not cards:
                     cards.append("<p>検索結果が見つかりませんでした。</p>")
+                q_esc = html_mod.escape(raw, quote=True)
                 out_html = (
-                    f"<html><head><title>検索: {html_mod.escape(raw[:18])}</title></head>"
+                    f"<html><head><title>検索: {html_mod.escape(raw[:18])}</title>"
+                    f"<style>body{{background:#f8fafc;padding:6px;}}</style></head>"
                     f"<body><h1>検索結果: {html_mod.escape(raw[:24])}</h1>"
+                    f'<input id="sq" type="text" placeholder="検索語を入力..." value="{q_esc}">'
+                    f'<button onclick="form_submit:search://|sq">🔍 再検索</button>'
                     f"{''.join(cards)}"
-                    f"<button onclick=\"browser_omni\">別の検索・URL</button></body></html>"
+                    f"<a href=\"chrome://newtab\">ホームへ戻る</a></body></html>"
                 )
                 return f"search://{urllib.parse.quote(raw)}", f"検索: {raw[:18]}", out_html[:max_chars]
             except Exception as exc:
@@ -568,9 +776,36 @@ class CompactHTMLFetcher:
                 return furl, rb.decode("utf-8", errors="replace")
 
             final_url, html_text = _fetch_decoded(url)
+            parsed_final = urllib.parse.urlparse(final_url)
+            host_final = (parsed_final.hostname or "").lower()
+            path_final = (parsed_final.path or "/").lower()
+
+            # Smart Google Homepage: prominent real search box + button + quick links!
+            if "google." in host_final and path_final in ("/", "/webhp"):
+                g_html = (
+                    '<html><head><title>Google</title>'
+                    '<style>body{background:#ffffff;padding:12px;text-align:center;}</style></head>'
+                    '<body>'
+                    '<h1 style="color:#1a73e8;text-align:center;font-size:20px;">Google</h1>'
+                    '<input id="f1" type="text" placeholder="Google で検索または URL を入力" value="">'
+                    '<button onclick="form_submit:search://|f1">🔍 Google 検索</button>'
+                    '<hr>'
+                    '<a href="https://news.google.com/?hl=ja">ニュース</a>'
+                    '<a href="https://ja.wikipedia.org/wiki/">Wikipedia</a>'
+                    '<a href="https://www.yahoo.co.jp/">Yahoo! JAPAN</a>'
+                    '<a href="chrome://newtab">ホームへ戻る</a>'
+                    '</body></html>'
+                )
+                return final_url, "Google", g_html
+
+            # Smart main-content extraction for heavy modern sites (GitHub, Wikipedia, news, blogs)
+            parse_source = html_text
+            if not re.search(r'<frame[^>]+src=', html_text, flags=re.I):
+                parse_source = _extract_main_html(html_text)
+
             img_cb = lambda iurl: _fetch_image_data_px(iurl, ctx, self.USER_AGENT, max_w=16, max_h=14)
             parser = _CompactHTMLParser(final_url, max_chars=max_chars, max_images=1, image_fetcher=img_cb)
-            parser.feed(html_text)
+            parser.feed(parse_source)
             title, compact = parser.build()
 
             # Support classic <frameset> / <frame src="..."> pages with real 2-column Flex layout!
