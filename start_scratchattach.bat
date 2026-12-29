@@ -21,11 +21,12 @@ if "%PID%"=="" (
 )
 
 echo.
-echo [dom] Scratch-First (外部HTML取得のみ・HTML/CSS/JS/スクロールはScratch内・超軽量・デフォルト)
-echo [dl] Blink Display-List (Real Chromium・高速)
-echo [fb] コンパクトRLEラスタ (Real Chromium・全ピクセル再現)
-set /p RMODE="描画モード [dom, dl, or fb] (default=dom): "
-if "%RMODE%"=="" set RMODE=dom
+echo [auto] Auto-Hybrid (通常サイト=Scratch内超軽量・YouTube等の複雑なサイトだけ自動でV8起動・デフォルト)
+echo [dom] Scratch-First (外部HTML取得のみ・HTML/CSS/JS/スクロールはScratch内・超軽量)
+echo [dl] Blink Display-List (常時 Real Chromium・高速)
+echo [fb] コンパクトRLEラスタ (常時 Real Chromium・全ピクセル再現)
+set /p RMODE="描画モード [auto, dom, dl, or fb] (default=auto): "
+if "%RMODE%"=="" set RMODE=auto
 
 if "%MODE%"=="2" (
   echo [OPEN] https://scratch.mit.edu/projects/%PID%/

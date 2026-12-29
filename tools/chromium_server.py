@@ -1221,6 +1221,16 @@ class ChromiumPool:
         ]
         if sys.platform != "win32":
             args.extend(["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu-sandbox"])
+        low_mem = os.environ.get("LOW_MEMORY", "1" if sys.platform != "win32" else "0").strip().lower() in ("1", "true", "yes")
+        if low_mem:
+            args.extend([
+                "--renderer-process-limit=1",
+                "--js-flags=--max-old-space-size=160",
+                "--disable-extensions",
+                "--disable-plugins",
+                "--mute-audio",
+                "--disable-features=Translate,BackForwardCache",
+            ])
         args.append("about:blank")
         self.proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         port_file = self.user_data / "DevToolsActivePort"

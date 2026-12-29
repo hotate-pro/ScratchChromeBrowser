@@ -1001,25 +1001,73 @@ def start_healthcheck_server(port: int, info_getter: Callable[[], dict[str, Any]
     return srv
 
 
+COMPLEX_SPA_DOMAINS = (
+    "youtube.com", "youtu.be", "m.youtube.com",
+    "x.com", "twitter.com", "instagram.com", "tiktok.com",
+    "twitch.tv", "open.spotify.com", "discord.com", "notion.so",
+    "figma.com", "canva.com", "scratch.mit.edu", "turbowarp.org",
+    "nicovideo.jp", "bilibili.com", "pixiv.net",
+    "chatgpt.com", "claude.ai", "maps.google.",
+)
+
+
+def is_complex_spa_url(url: str) -> bool:
+    u = (url or "").strip().lower()
+    if not u:
+        return False
+    if u.startswith(("search://", "chrome://")):
+        return False
+    parsed = urllib.parse.urlparse(u if u.startswith(("http://", "https://")) else "https://" + u)
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return False
+    return any(host == d or host.endswith("." + d) or d in host for d in COMPLEX_SPA_DOMAINS)
+
+
+def is_js_spa_shell(raw_html: str, compact_html: str) -> bool:
+    """Detect JS-only SPA shells (empty root/app mount, YouTube app, 'enable JavaScript' walls)."""
+    low_raw = (raw_html or "").lower()
+    if "<script" not in low_raw:
+        return False
+    markers = (
+        "<ytd-app", 'id="root"', "id='root'", 'id="app"', "id='app'",
+        'id="__next"', 'id="__nuxt"', "enable javascript", "javascriptを有効",
+        "javascript is required", "need to enable javascript",
+    )
+    has_marker = any(m in low_raw for m in markers)
+    plain = re.sub(r"<[^>]+>", " ", compact_html or "")
+    plain = re.sub(r"\s+", " ", plain).replace("ホームへ戻る", "").strip()
+    if has_marker and len(plain) < 220:
+        return True
+    if len(plain) < 60 and len(raw_html or "") > 4000:
+        return True
+    return False
+
+
 class ScratchAttachBridge:
     """
     Drives ScratchChrome over any 256-digit-safe `ScratchAttachCloudAdapter`.
 
     Render Modes:
-      - `dom` (default, Scratch-First!): Server ONLY fetches external HTTP/HTTPS HTML
-        (zero Chromium, < 40 MB RAM!) and streams compact HTML via `CLD_KIND = 3`.
-        Scratch itself runs HTML5 parsing, CSS3 layout, JS, buttons, tabs & scrolling!
-      - `dl` / `fb`: Optional Headless Chromium Blink Display-List / RLE bitmap streaming.
+      - `auto` (default, Auto-Hybrid!):
+          * Normal sites (Google, Search, Abe Hiroshi, Wikipedia, GitHub, blogs, forms)
+            -> Scratch-First `dom` mode (`CLD_KIND = 3`, ZERO Chromium RAM < 40 MB!)
+          * Complex JS/SPA sites (YouTube, X, Discord, TikTok, etc. or detected SPA shells)
+            -> Lazy-started 512MB-optimized Chromium V8 (`CLD_KIND = 2` Display-List)
+            with automatic idle shutdown to reclaim RAM on belmo.io!
+      - `dom`: Always Scratch-First raw HTML (zero Chromium).
+      - `dl` / `fb`: Always Headless Chromium Blink Display-List / RLE bitmap streaming.
     """
 
     def __init__(
         self,
         pool: ChromiumPool | None,
         transport: Any,
-        render_mode: str = "dom",
+        render_mode: str = "auto",
         raster_step: int = 2,
         ack_timeout: float = 0.45,
         max_dom_chars: int = 4800,
+        v8_idle_seconds: float = 120.0,
     ) -> None:
         self.pool = pool
         self.transport = transport
@@ -1027,6 +1075,7 @@ class ScratchAttachBridge:
         self.raster_step = raster_step
         self.ack_timeout = ack_timeout
         self.max_dom_chars = max_dom_chars
+        self.v8_idle_seconds = v8_idle_seconds
         if pool is not None:
             self.chars = pool.chars
             self.char_idx = pool.char_idx
@@ -1039,11 +1088,54 @@ class ScratchAttachBridge:
         self._ack_event = threading.Event()
         self._cmd_lock = threading.Lock()
         self._send_lock = threading.Lock()
+        self._pool_lock = threading.Lock()
+        self._active_v8 = render_mode in ("dl", "fb")
+        self._v8_last_used = 0.0
+        self._stop_event = threading.Event()
+        if render_mode == "auto":
+            threading.Thread(target=self._v8_idle_reaper, daemon=True).start()
+
+    def _ensure_v8_pool(self) -> ChromiumPool | None:
+        with self._pool_lock:
+            self._v8_last_used = time.monotonic()
+            if self.pool is not None:
+                return self.pool
+            try:
+                print("[Auto-Hybrid] Complex SPA detected -> launching lazy 512MB-optimized Chromium (V8)...")
+                p = ChromiumPool(http_port=0)
+                p.start()
+                self.pool = p
+                return p
+            except Exception as exc:
+                print(f"[Auto-Hybrid] Chromium unavailable ({exc}); staying in Scratch-First dom mode.")
+                return None
+
+    def _stop_v8_pool(self) -> None:
+        with self._pool_lock:
+            if self.pool is not None and self.render_mode == "auto":
+                print("[Auto-Hybrid] Reclaiming RAM: shutting down idle Chromium (V8)...")
+                try:
+                    self.pool.stop()
+                except Exception:
+                    pass
+                self.pool = None
+                self._active_v8 = False
+
+    def _v8_idle_reaper(self) -> None:
+        while not self._stop_event.wait(timeout=15.0):
+            if self.pool is not None and self.v8_idle_seconds > 0:
+                if time.monotonic() - self._v8_last_used > self.v8_idle_seconds:
+                    self._stop_v8_pool()
+
+    def close(self) -> None:
+        self._stop_event.set()
+        if self.pool is not None and self.render_mode == "auto":
+            self._stop_v8_pool()
 
     def start(self, push_initial: bool = True) -> None:
         self.transport.on_set(self._handle_var_update)
         self.transport.set_var("PING", "2")
-        if push_initial and self.render_mode != "dom":
+        if push_initial and self.render_mode in ("dl", "fb"):
             self.push_current_view()
 
     def _handle_var_update(self, name: str, value: str) -> None:
@@ -1123,13 +1215,46 @@ class ScratchAttachBridge:
         stats.update({"status": status, "url": url, "body": body_text})
         return stats
 
+    def _push_v8_nav(self, raw_url: str) -> dict[str, Any] | None:
+        p = self._ensure_v8_pool()
+        if p is None:
+            return None
+        target = raw_url.strip()
+        if not target.startswith(("http://", "https://", "file://", "data:")):
+            target = "https://" + target
+        p.execute_command(f"NAV:{target}")
+        self._active_v8 = True
+        self._v8_last_used = time.monotonic()
+        return self.push_current_view(mode_override="dl")
+
+    def push_auto_url(self, query_or_url: str) -> dict[str, Any]:
+        """Auto-Hybrid router: Scratch-First DOM for normal sites, lazy V8 Chromium for YouTube/SPAs."""
+        raw = (query_or_url or "").strip()
+        if self.render_mode == "auto" and is_complex_spa_url(raw):
+            v8_res = self._push_v8_nav(raw)
+            if v8_res is not None:
+                return v8_res
+
+        # Try lightweight Scratch-First DOM fetch first
+        final_url, title, compact_html = self.fetcher.fetch_compact_html(raw, max_chars=self.max_dom_chars)
+        if self.render_mode == "auto" and is_js_spa_shell(compact_html, compact_html):
+            v8_res = self._push_v8_nav(final_url)
+            if v8_res is not None:
+                return v8_res
+
+        self._active_v8 = False
+        kind, env = self.build_dom_envelope(final_url, title, compact_html)
+        stats = self._send_envelope(kind, env, label=f"DOM {title} ({final_url})")
+        stats.update({"url": final_url, "title": title, "html_chars": len(compact_html)})
+        return stats
+
     def _run_cmd_and_push(self, cmd: str) -> None:
         with self._cmd_lock:
             print(f"[scratchattach] CMD: {cmd[:80]}")
             if cmd == "HELLO":
-                # Keep Scratch's native local chrome://newtab intact in dom mode!
+                # Keep Scratch's native local chrome://newtab intact in auto/dom mode!
                 self.transport.set_var("PING", "2")
-                if self.render_mode != "dom" and self.pool is not None:
+                if self.render_mode in ("dl", "fb") and self.pool is not None:
                     self.push_current_view()
                 return
             if cmd.startswith("FETCH:"):
@@ -1139,6 +1264,15 @@ class ScratchAttachBridge:
             if self.render_mode == "dom":
                 if cmd.startswith("NAV:"):
                     self.push_dom_url(cmd[4:].strip())
+                return
+            if self.render_mode == "auto":
+                if cmd.startswith("NAV:"):
+                    self.push_auto_url(cmd[4:].strip())
+                    return
+                if self._active_v8 and self.pool is not None:
+                    self._v8_last_used = time.monotonic()
+                    self.pool.execute_command(cmd)
+                    self.push_current_view(mode_override="dl")
                 return
             if self.pool is not None:
                 self.pool.execute_command(cmd)
@@ -1164,9 +1298,9 @@ def main() -> int:
     ap.add_argument("--project-id", default=os.environ.get("SCRATCH_PROJECT_ID", ""), help="Numeric Scratch / TurboWarp project ID")
     ap.add_argument(
         "--render-mode",
-        choices=("dom", "dl", "fb"),
-        default=os.environ.get("RENDER_MODE", "dom"),
-        help="dom=Scratch-First raw HTML (zero Chromium, default), dl=Blink Display-List, fb=RLE raster",
+        choices=("auto", "dom", "dl", "fb"),
+        default=os.environ.get("RENDER_MODE", "auto"),
+        help="auto=Scratch-First + lazy V8 for YouTube/SPAs (default), dom=always Scratch-First, dl/fb=always Chromium",
     )
     ap.add_argument("--max-dom-chars", type=int, default=int(os.environ.get("MAX_DOM_CHARS", "4800")))
     ap.add_argument("--raster-step", type=int, default=2, help="Pixel step for --render-mode fb (2..4)")
@@ -1204,6 +1338,8 @@ def main() -> int:
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         start_url = args.initial_url or f"http://127.0.0.1:{args.http_port}/newtab"
         pool.active_tab().navigate(start_url, wait_sec=4.0)
+    elif args.render_mode == "auto":
+        print("[Auto-Hybrid] auto mode enabled: Scratch-First (<40MB) by default, lazy 512MB V8/Chromium ONLY for YouTube/SPAs!")
     else:
         print("[Scratch-First] dom mode enabled: ZERO Chromium (pure Python fetcher, < 40 MB RAM!)")
 
@@ -1216,7 +1352,7 @@ def main() -> int:
         max_dom_chars=args.max_dom_chars,
     )
     try:
-        bridge.start(push_initial=(args.render_mode != "dom"))
+        bridge.start(push_initial=(args.render_mode in ("dl", "fb")))
         if args.platform == "turbowarp":
             print(f"[OPEN] TurboWarp: https://turbowarp.org/{args.project_id}")
         else:
@@ -1227,6 +1363,7 @@ def main() -> int:
     except KeyboardInterrupt:
         print("\nShutting down scratchattach bridge.")
     finally:
+        bridge.close()
         adapter.close()
         if httpd is not None:
             httpd.shutdown()

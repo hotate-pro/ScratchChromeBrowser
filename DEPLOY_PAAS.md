@@ -14,7 +14,7 @@ HTML5 解析・CSS3 レイアウト・JS 実行・ボタン・フォーム・タ
    | --- | --- | --- | --- |
    | `SCRATCH_PROJECT_ID` | **必須** | `123456789` | 公開した Scratch / TurboWarp プロジェクトID（数字） |
    | `SCRATCH_PLATFORM` | 任意 | `turbowarp` | `turbowarp`（ログイン不要）または `scratch`（本家） |
-   | `RENDER_MODE` | 任意 | `dom` | `dom`（Scratch-First・超軽量） |
+   | `RENDER_MODE` | 任意 | `auto` | `auto`（通常=Scratch内超軽量・YouTube等の複雑なサイトだけ自動で512MB省メモリV8起動） / `dom` |
    | `MAX_DOM_CHARS` | 任意 | `4800` | 外部 HTML（画像・レイアウト込み）の最大文字数 |
    | `SCRATCH_USERNAME` | 本家時 | — | 本家 `scratch.mit.edu` 接続時のみ |
    | `SCRATCH_SESSION_ID` | 本家時 | — | 本家接続時の `scratchsessionsid`（または `SCRATCH_PASSWORD`） |
