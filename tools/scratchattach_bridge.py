@@ -421,17 +421,62 @@ class CompactHTMLFetcher:
 
         url = raw if raw.startswith(("http://", "https://")) else "https://" + raw
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": self.USER_AGENT, "Accept-Language": "ja,en;q=0.8"})
-            with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
-                ctype = (resp.headers.get("Content-Type") or "").lower()
-                raw_bytes = resp.read(400_000)
-                final_url = resp.geturl() or url
-            m = re.search(r"charset=([^\s;]+)", ctype)
-            enc = m.group(1).strip().strip("\"'") if m else "utf-8"
-            html_text = raw_bytes.decode(enc, errors="replace")
+            def _fetch_decoded(target_url: str) -> tuple[str, str]:
+                r = urllib.request.Request(target_url, headers={"User-Agent": self.USER_AGENT, "Accept-Language": "ja,en;q=0.8"})
+                with urllib.request.urlopen(r, timeout=10, context=ctx) as resp:
+                    ct = (resp.headers.get("Content-Type") or "").lower()
+                    rb = resp.read(400_000)
+                    furl = resp.geturl() or target_url
+                m_hdr = re.search(r"charset=([^\s;]+)", ct)
+                enc_cand = m_hdr.group(1).strip().strip("\"'") if m_hdr else ""
+                if not enc_cand:
+                    head_ascii = rb[:4096].decode("latin-1", errors="ignore")
+                    m_meta = re.search(r"charset\s*=\s*['\"]?([a-zA-Z0-9_\-]+)", head_ascii, flags=re.I)
+                    if m_meta:
+                        enc_cand = m_meta.group(1).strip()
+                norm = enc_cand.lower()
+                if norm in ("shift_jis", "shift-jis", "sjis", "x-sjis", "ms932", "windows-31j"):
+                    enc_cand = "cp932"
+                if enc_cand:
+                    try:
+                        return furl, rb.decode(enc_cand, errors="replace")
+                    except LookupError:
+                        pass
+                for trial in ("utf-8", "cp932", "euc_jp"):
+                    try:
+                        return furl, rb.decode(trial)
+                    except UnicodeDecodeError:
+                        continue
+                return furl, rb.decode("utf-8", errors="replace")
+
+            final_url, html_text = _fetch_decoded(url)
             parser = _CompactHTMLParser(final_url, max_chars=max_chars)
             parser.feed(html_text)
             title, compact = parser.build()
+
+            # Support classic <frameset> / <frame src="..."> pages (e.g., 阿部寛のホームページ!)
+            frame_srcs = re.findall(r'<frame[^>]+src=["\']?([^"\'\s>]+)["\']?', html_text, flags=re.I)
+            if frame_srcs and (len(parser._out) <= 2 or "表示できるテキストがありませんでした" in compact):
+                merged_parts: list[str] = []
+                # Prefer right/main frame first (or second frame when 2-column menu+main)
+                ordered = frame_srcs[1:] + frame_srcs[:1] if len(frame_srcs) >= 2 else frame_srcs
+                for fsrc in ordered[:2]:
+                    furl = urllib.parse.urljoin(final_url, fsrc)
+                    try:
+                        fu, fhtml = _fetch_decoded(furl)
+                        fp = _CompactHTMLParser(fu, max_chars=max(600, max_chars // 2))
+                        fp.feed(fhtml)
+                        body_inner = "".join(fp._out)
+                        if body_inner:
+                            merged_parts.append(body_inner)
+                    except Exception:
+                        continue
+                if merged_parts:
+                    compact = (
+                        f"<html><head><title>{html_mod.escape(title)}</title></head>"
+                        f"<body>{''.join(merged_parts)[:max_chars]}"
+                        f"<a href=\"chrome://newtab\">ホームへ戻る</a></body></html>"
+                    )
             return final_url, title, compact
         except Exception as exc:
             err_html = (
