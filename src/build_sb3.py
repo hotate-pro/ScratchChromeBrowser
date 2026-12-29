@@ -23,8 +23,15 @@ from sb3_builder import ProjectBuilder
 
 
 def make_backdrop_png() -> bytes:
+    thumb_path = ROOT / "dist" / "thumbnail.png"
     buf = io.BytesIO()
-    Image.new("RGBA", (480, 360), (255, 255, 255, 255)).save(buf, format="PNG", optimize=True)
+    if thumb_path.exists():
+        img = Image.open(thumb_path).convert("RGBA")
+        if img.size != (480, 360):
+            img = img.resize((480, 360), Image.Resampling.LANCZOS)
+        img.save(buf, format="PNG", optimize=True)
+    else:
+        Image.new("RGBA", (480, 360), (255, 255, 255, 255)).save(buf, format="PNG", optimize=True)
     return buf.getvalue()
 
 
