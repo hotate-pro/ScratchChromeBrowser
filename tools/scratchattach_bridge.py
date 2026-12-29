@@ -25,6 +25,7 @@ Render Modes (`--render-mode`):
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import getpass
 import html as html_mod
 import html.parser
@@ -57,8 +58,8 @@ from mhtml_to_scratch import _image_bytes_to_data_px
 
 # Exact 5 burst data channel variable names (without "☁ " prefix for scratchattach)
 DATA_CHANNELS = ("PAL", "META", "FRAME", "C4", "C5")
-CHUNK_PAYLOAD_DIGITS = 248  # '1' guard + 248 payload = 249 digits <= 256 hard cap
-BURST_PAYLOAD_DIGITS = CHUNK_PAYLOAD_DIGITS * len(DATA_CHANNELS)  # 1,240 digits/burst
+CHUNK_PAYLOAD_DIGITS = 255  # '1' guard + 255 payload = 256 digits (100% of Scratch cap!)
+BURST_PAYLOAD_DIGITS = CHUNK_PAYLOAD_DIGITS * len(DATA_CHANNELS)  # 1,275 digits/burst
 
 
 def validate_cloud_value(name: str, value: Any) -> str:
@@ -94,20 +95,46 @@ class ScratchAttachCloudAdapter:
     and enforces strict 256-digit pure-numeric validation on every `set_var`.
     """
 
-    def __init__(self, cloud: Any, var_delay: float = 0.08) -> None:
+    def __init__(self, cloud: Any, var_delay: float = 0.0) -> None:
         self.cloud = cloud
         self.var_delay = var_delay
         self._callback: Callable[[str, str], None] | None = None
         self._events = None
         self._lock = threading.Lock()
+        self._last_sent: dict[str, str] = {}
 
     def set_var(self, name: str, value: Any) -> None:
         clean = normalize_var_name(name)
         sval = validate_cloud_value(clean, value)
         with self._lock:
+            if clean not in ("SEQ", "ACK", "PING") and self._last_sent.get(clean) == sval:
+                return
             self.cloud.set_var(clean, sval)
+            self._last_sent[clean] = sval
             if self.var_delay > 0:
                 time.sleep(self.var_delay)
+
+    def set_vars_batch(self, mapping: dict[str, Any]) -> int:
+        """Atomically batch-send multiple cloud vars using scratchattach `set_vars` with zero double-sleep."""
+        clean_map: dict[str, str] = {}
+        with self._lock:
+            for name, value in mapping.items():
+                clean = normalize_var_name(name)
+                sval = validate_cloud_value(clean, value)
+                if clean not in ("SEQ", "ACK", "PING") and self._last_sent.get(clean) == sval:
+                    continue
+                clean_map[clean] = sval
+            if not clean_map:
+                return 0
+            if hasattr(self.cloud, "set_vars"):
+                self.cloud.set_vars(clean_map, intelligent_waits=True)
+            else:
+                for k, v in clean_map.items():
+                    self.cloud.set_var(k, v)
+                    if self.var_delay > 0:
+                        time.sleep(self.var_delay)
+            self._last_sent.update(clean_map)
+            return len(clean_map)
 
     def on_set(self, callback: Callable[[str, str], None]) -> None:
         self._callback = callback
@@ -154,8 +181,8 @@ def connect_scratchattach_cloud(
 
     if platform == "turbowarp":
         cloud = sa.get_tw_cloud(pid, purpose="ScratchChrome Live Chromium Bridge")
-        delay = 0.03 if var_delay is None else var_delay
-        print(f"[scratchattach] Connected to TurboWarp public cloud (project_id={pid}, delay={delay}s)")
+        delay = 0.0 if var_delay is None else var_delay
+        print(f"[scratchattach] Connected to TurboWarp public cloud (project_id={pid}, fast-batch=on)")
         return ScratchAttachCloudAdapter(cloud, var_delay=delay)
 
     if platform == "scratch":
@@ -180,8 +207,8 @@ def connect_scratchattach_cloud(
                 session = sa.login(username, password)
 
         cloud = session.connect_cloud(pid)
-        delay = 0.12 if var_delay is None else var_delay
-        print(f"[scratchattach] Connected to Official scratch.mit.edu cloud (project_id={pid}, delay={delay}s)")
+        delay = 0.0 if var_delay is None else var_delay
+        print(f"[scratchattach] Connected to Official scratch.mit.edu cloud (project_id={pid}, fast-batch=on)")
         return ScratchAttachCloudAdapter(cloud, var_delay=delay)
 
     raise ValueError(f"Unknown platform: {platform!r}")
@@ -676,11 +703,33 @@ class CompactHTMLFetcher:
     USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     WIKI_USER_AGENT = "ScratchChrome/2.0 (https://github.com/hotate-pro/ScratchChromeBrowser)"
 
-    def fetch_compact_html(self, query_or_url: str, max_chars: int = 2800) -> tuple[str, str, str]:
-        """Returns `(resolved_url, title, compact_html)`."""
+    def __init__(self, cache_ttl: float = 30.0, max_cache: int = 32) -> None:
+        self._cache_ttl = cache_ttl
+        self._max_cache = max_cache
+        self._cache: dict[tuple[str, int], tuple[float, tuple[str, str, str]]] = {}
+        self._cache_lock = threading.Lock()
+
+    def fetch_compact_html(self, query_or_url: str, max_chars: int = 4800) -> tuple[str, str, str]:
+        """Returns `(resolved_url, title, compact_html)` with 30s in-memory cache."""
         raw = (query_or_url or "").strip()
         if not raw:
             return "chrome://newtab", "新しいタブ", "<html><head><title>新しいタブ</title></head><body><h1>新しいタブ</h1></body></html>"
+        cache_key = (raw, max_chars)
+        now = time.monotonic()
+        with self._cache_lock:
+            hit = self._cache.get(cache_key)
+            if hit and now - hit[0] < self._cache_ttl:
+                return hit[1]
+        res = self._fetch_uncached(raw, max_chars=max_chars)
+        if res[1] not in ("取得エラー", "検索エラー"):
+            with self._cache_lock:
+                self._cache[cache_key] = (now, res)
+                if len(self._cache) > self._max_cache:
+                    oldest = min(self._cache, key=lambda k: self._cache[k][0])
+                    self._cache.pop(oldest, None)
+        return res
+
+    def _fetch_uncached(self, raw: str, max_chars: int = 4800) -> tuple[str, str, str]:
 
         is_url = raw.startswith(("http://", "https://")) or ("." in raw and " " not in raw)
         try:
@@ -814,30 +863,40 @@ class CompactHTMLFetcher:
                 if len(frame_srcs) >= 2:
                     left_url = urllib.parse.urljoin(final_url, frame_srcs[0])
                     right_url = urllib.parse.urljoin(final_url, frame_srcs[1])
-                    left_html = ""
-                    left_bg = "#f0f0ff"
-                    right_html = ""
-                    right_bg = "#ffffff"
-                    try:
-                        lu, lraw = _fetch_decoded(left_url)
-                        lp = _CompactHTMLParser(lu, max_chars=900, max_images=0)
-                        lp.feed(lraw)
-                        lp._flush_block()
-                        left_html = "".join(lp._out)
-                        if lp.body_bg:
-                            left_bg = lp.body_bg
-                    except Exception:
-                        pass
-                    try:
-                        ru, rraw = _fetch_decoded(right_url)
-                        rp_p = _CompactHTMLParser(ru, max_chars=max(1600, max_chars - len(left_html) - 220), max_images=1, image_fetcher=img_cb)
-                        rp_p.feed(rraw)
-                        rp_p._flush_block()
-                        right_html = "".join(rp_p._out)
-                        if rp_p.body_bg:
-                            right_bg = rp_p.body_bg
-                    except Exception:
-                        pass
+
+                    def _load_left() -> tuple[str, str]:
+                        l_html, l_bg = "", "#f0f0ff"
+                        try:
+                            lu, lraw = _fetch_decoded(left_url)
+                            lp = _CompactHTMLParser(lu, max_chars=900, max_images=0)
+                            lp.feed(lraw)
+                            lp._flush_block()
+                            l_html = "".join(lp._out)
+                            if lp.body_bg:
+                                l_bg = lp.body_bg
+                        except Exception:
+                            pass
+                        return l_html, l_bg
+
+                    def _load_right() -> tuple[str, str]:
+                        r_html, r_bg = "", "#ffffff"
+                        try:
+                            ru, rraw = _fetch_decoded(right_url)
+                            rp_p = _CompactHTMLParser(ru, max_chars=max(1600, max_chars - 1120), max_images=1, image_fetcher=img_cb)
+                            rp_p.feed(rraw)
+                            rp_p._flush_block()
+                            r_html = "".join(rp_p._out)
+                            if rp_p.body_bg:
+                                r_bg = rp_p.body_bg
+                        except Exception:
+                            pass
+                        return r_html, r_bg
+
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as fp_pool:
+                        fl = fp_pool.submit(_load_left)
+                        fr = fp_pool.submit(_load_right)
+                        left_html, left_bg = fl.result()
+                        right_html, right_bg = fr.result()
                     if left_html or right_html:
                         compact = (
                             f"<html><head><title>{html_mod.escape(title)}</title>"
@@ -941,8 +1000,8 @@ class ScratchAttachBridge:
         transport: Any,
         render_mode: str = "dom",
         raster_step: int = 2,
-        ack_timeout: float = 1.5,
-        max_dom_chars: int = 2800,
+        ack_timeout: float = 0.45,
+        max_dom_chars: int = 4800,
     ) -> None:
         self.pool = pool
         self.transport = transport
@@ -999,16 +1058,22 @@ class ScratchAttachBridge:
             self.frame_id = (self.frame_id % 899) + 1
             for bidx, burst_payload in enumerate(chunks, 1):
                 seq = self.frame_id * 100000 + kind * 10000 + bidx * 100 + total_bursts
+                batch: dict[str, str] = {}
                 for ci, ch_name in enumerate(DATA_CHANNELS):
                     start = ci * CHUNK_PAYLOAD_DIGITS
                     part = burst_payload[start : start + CHUNK_PAYLOAD_DIGITS]
-                    self.transport.set_var(ch_name, "1" + part)
+                    batch[ch_name] = "1" + part
                 self._ack_event.clear()
-                self.transport.set_var("SEQ", str(seq))
+                batch["SEQ"] = str(seq)
+                if hasattr(self.transport, "set_vars_batch"):
+                    self.transport.set_vars_batch(batch)
+                else:
+                    for k, v in batch.items():
+                        self.transport.set_var(k, v)
                 if bidx < total_bursts:
                     deadline = time.monotonic() + self.ack_timeout
                     while self._ack_val != seq and time.monotonic() < deadline:
-                        self._ack_event.wait(timeout=min(0.05, max(0.0, deadline - time.monotonic())))
+                        self._ack_event.wait(timeout=min(0.02, max(0.0, deadline - time.monotonic())))
                         self._ack_event.clear()
 
         stats = {"kind": kind, "digits": len(env_digits), "bursts": total_bursts, "label": label}
