@@ -1657,7 +1657,16 @@ def start_healthcheck_server(port: int, info_getter: Callable[[], dict[str, Any]
         if state["pool"] is None:
             with init_lock:
                 if state["pool"] is None:
-                    p = LiteBrowserPool(http_port=0)
+                    p = None
+                    try:
+                        from chromium_server import ChromiumPool as _CPool
+                        cp = _CPool(http_port=0)
+                        cp.start()
+                        p = cp
+                        print(f"[web] Started Real ChromiumPool ({cp.bin}) for /play!", flush=True)
+                    except Exception as exc:
+                        print(f"[web] Real ChromiumPool unavailable ({exc}); falling back to LiteBrowserPool", flush=True)
+                        p = LiteBrowserPool(http_port=0)
                     state["pool"] = p
                     state["mgr"] = HTTPCloudManager(p)
         return state["pool"], state["mgr"]
