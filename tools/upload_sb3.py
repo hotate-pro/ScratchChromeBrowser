@@ -146,7 +146,16 @@ def main() -> int:
             return 1
 
     print(f"[project.json] Overwriting project {pid} ({len(json.dumps(project_json)):,} B)...")
-    resp = project.set_json(project_json)
+    try:
+        resp = project.set_json(project_json)
+    except Exception as exc:
+        if username and password and any(k in str(exc).lower() for k in ("unauthorized", "forbidden", "403", "401")):
+            print("[login] Session expired during asset upload; re-logging in once...")
+            session = sa.login(username, password)
+            project = session.connect_project(pid)
+            resp = project.set_json(project_json)
+        else:
+            raise
     print(f"[OK] Saved! Response: {resp}")
     try:
         sys.path.insert(0, str(ROOT / "tools"))

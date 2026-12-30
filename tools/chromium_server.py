@@ -118,12 +118,18 @@ def find_chromium_binary() -> str:
         found = shutil.which(name)
         if found:
             return found
-    # Check Playwright cache if present
-    for base in (pathlib.Path.home() / ".cache" / "ms-playwright", pathlib.Path("/ms-playwright")):
+    # Check project-local .browsers (Render PaaS) and Playwright cache if present
+    for base in (ROOT / ".browsers", pathlib.Path.home() / ".cache" / "ms-playwright", pathlib.Path("/ms-playwright")):
         if base.exists():
-            for cand in base.glob("chromium-*/chrome-linux/chrome"):
-                if cand.exists():
-                    return str(cand)
+            for pat in (
+                "chromium_headless_shell-*/chrome-linux/headless_shell",
+                "chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell",
+                "chromium-*/chrome-linux/chrome",
+                "chromium-*/chrome-linux64/chrome",
+            ):
+                for cand in sorted(base.glob(pat)):
+                    if cand.exists():
+                        return str(cand)
     raise FileNotFoundError("Google Chrome, Chromium, or Microsoft Edge not found on this machine.")
 
 
@@ -768,6 +774,8 @@ def resolve_builtin_html(url: str, base_url: str = "") -> tuple[str, str] | None
                     return s_html, (f"{base_url}/builtin/css3" if base_url else s_url)
                 if slug == "gallery.scratch.jp":
                     return s_html, (f"{base_url}/builtin/gallery" if base_url else s_url)
+                if slug == "formslab.scratch.jp":
+                    return s_html, (f"{base_url}/builtin/formslab" if base_url else s_url)
                 return s_html, s_url
     except Exception:
         pass
@@ -780,6 +788,7 @@ def resolve_builtin_slug(slug: str) -> str | None:
         "jslab": "https://jslab.scratch.jp",
         "css3": "https://css3.scratch.jp",
         "gallery": "https://gallery.scratch.jp",
+        "formslab": "https://formslab.scratch.jp",
     }
     target = mapping.get(s)
     if not target:
@@ -1219,9 +1228,11 @@ class ChromiumPool:
         return VP_W / float(self.css_width)
 
     def start(self) -> None:
-        args = [
-            self.bin,
-            "--headless=new",
+        is_headless_shell = "headless" in pathlib.Path(self.bin).name.lower()
+        args = [self.bin]
+        if not is_headless_shell:
+            args.append("--headless=new")
+        args.extend([
             "--hide-scrollbars",
             "--no-first-run",
             "--no-default-browser-check",
@@ -1234,7 +1245,7 @@ class ChromiumPool:
             f"--user-data-dir={self.user_data}",
             "--remote-debugging-port=0",
             f"--window-size={self.css_width},{int(round(VP_H_NORMAL / self.css_scale))}",
-        ]
+        ])
         if sys.platform != "win32":
             args.extend(["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu-sandbox"])
         low_mem = os.environ.get("LOW_MEMORY", "1" if sys.platform != "win32" else "0").strip().lower() in ("1", "true", "yes")
@@ -1987,55 +1998,187 @@ def _draw_lite_text(
 
 
 class _LiteHTMLParser(html.parser.HTMLParser):
+    """Rich HTML5 + Form parser for Zero-Chromium Lite Mode (`/play`)."""
+
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.title = ""
+        self.bg_hex = "#f8fafc"
         self._in_title = False
         self._skip = 0
-        self.items: list[dict[str, str]] = []  # {kind: h1|h2|p|a|btn|input, text, href}
+        self._in_style = False
+        self._style_buf: list[str] = []
+        self.css_bg: dict[str, str] = {}
+        self.css_col: dict[str, str] = {}
+        self.items: list[dict[str, Any]] = []
         self._cur_href = ""
+        self._cur_form_action = ""
         self._in_a = False
         self._in_btn = False
+        self._in_textarea = False
+        self._ta_meta: dict[str, Any] = {}
+        self._in_select = False
+        self._sel_meta: dict[str, Any] = {}
+        self._in_option = False
+        self._opt_sel = False
         self._cur_tag = ""
+        self._input_seq = 0
+
+    def _parse_mini_css(self, css: str) -> None:
+        css = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
+        for m in re.finditer(r"([^{}]+)\{([^{}]+)\}", css):
+            sel = m.group(1).strip().lower()
+            for decl in m.group(2).split(";"):
+                if ":" not in decl:
+                    continue
+                k, v = decl.split(":", 1)
+                kl, vl = k.strip().lower(), v.strip()
+                mh = re.search(r"#[0-9a-fA-F]{3,6}", vl)
+                if not mh:
+                    continue
+                hx = mh.group(0)
+                if len(hx) == 4:
+                    hx = "#" + "".join(c * 2 for c in hx[1:])
+                if kl in ("background", "background-color"):
+                    if sel == "body":
+                        self.bg_hex = hx
+                    self.css_bg[sel] = hx
+                elif kl == "color":
+                    self.css_col[sel] = hx
+
+    def _extract_inline_color(self, style: str, prop: str) -> str:
+        for part in (style or "").split(";"):
+            if ":" not in part:
+                continue
+            k, v = part.split(":", 1)
+            if k.strip().lower() == prop:
+                mh = re.search(r"#[0-9a-fA-F]{3,6}", v)
+                if mh:
+                    hx = mh.group(0)
+                    return "#" + "".join(c * 2 for c in hx[1:]) if len(hx) == 4 else hx
+        return ""
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
         ad = {k.lower(): (v or "") for k, v in attrs}
-        if t in ("script", "style", "noscript", "svg"):
+        if t == "style":
+            self._in_style = True
+            self._style_buf = []
+            return
+        if t in ("script", "noscript", "svg"):
             self._skip += 1
             return
-        if t == "title":
+        if self._skip > 0:
+            return
+        st = ad.get("style", "")
+        if t == "body":
+            bg = self._extract_inline_color(st, "background") or self._extract_inline_color(st, "background-color")
+            if bg:
+                self.bg_hex = bg
+        elif t == "title":
             self._in_title = True
+        elif t == "form":
+            self._cur_form_action = ad.get("action", "")
         elif t == "a":
             self._in_a = True
             self._cur_href = ad.get("href", "")
         elif t == "button":
             self._in_btn = True
-        elif t in ("h1", "h2", "h3", "p", "li", "div", "tr"):
-            self._cur_tag = t
+            self._btn_bg = self._extract_inline_color(st, "background") or self._extract_inline_color(st, "background-color") or "#1a73e8"
+        elif t == "hr":
+            self.items.append({"kind": "hr", "text": ""})
+        elif t == "textarea":
+            self._input_seq += 1
+            self._in_textarea = True
+            self._ta_meta = {
+                "kind": "textarea",
+                "key": ad.get("name") or ad.get("id") or f"ta_{self._input_seq}",
+                "placeholder": ad.get("placeholder", ""),
+                "text": "",
+                "action": self._cur_form_action,
+            }
+        elif t == "select":
+            self._input_seq += 1
+            self._in_select = True
+            self._sel_meta = {
+                "kind": "select",
+                "key": ad.get("name") or ad.get("id") or f"sel_{self._input_seq}",
+                "opts": [],
+                "text": "",
+                "action": self._cur_form_action,
+            }
+        elif t == "option" and self._in_select:
+            self._in_option = True
+            self._opt_sel = any(k.lower() == "selected" for k, _ in attrs)
         elif t == "input":
-            itype = ad.get("type", "text").lower()
-            if itype == "submit":
-                self.items.append({"kind": "btn", "text": ad.get("value") or "送信", "href": ""})
-            elif itype != "hidden":
-                self.items.append({"kind": "input", "text": ad.get("value") or ad.get("placeholder") or "入力...", "href": ad.get("name", "q")})
+            self._input_seq += 1
+            itype = ad.get("type", "text").lower() or "text"
+            if itype == "hidden":
+                return
+            if itype == "radio":
+                key = ad.get("id") or f"radio_{self._input_seq}"
+            else:
+                key = ad.get("name") or ad.get("id") or f"in_{self._input_seq}"
+            checked = any(k.lower() == "checked" for k, _ in attrs)
+            if itype in ("submit", "reset", "button"):
+                lbl = ad.get("value") or ("送信" if itype == "submit" else ("リセット" if itype == "reset" else "ボタン"))
+                self.items.append({"kind": itype if itype in ("submit", "reset") else "btn", "text": lbl, "key": key, "bg": "#1a73e8" if itype == "submit" else "#64748b", "action": self._cur_form_action})
+            else:
+                defv = ad.get("value", "")
+                if not defv and itype == "color":
+                    defv = "#1a73e8"
+                elif not defv and itype == "range":
+                    defv = "50"
+                self.items.append({
+                    "kind": "input",
+                    "itype": itype,
+                    "key": key,
+                    "name": ad.get("name", ""),
+                    "text": defv,
+                    "placeholder": ad.get("placeholder", ""),
+                    "checked": checked,
+                    "min": ad.get("min", "0") or "0",
+                    "max": ad.get("max", "100") or "100",
+                    "action": self._cur_form_action,
+                })
+        elif t in ("h1", "h2", "h3", "p", "li", "div", "tr", "th", "td", "header", "footer"):
+            self._cur_tag = t
+            self._cur_style_bg = self._extract_inline_color(st, "background") or self._extract_inline_color(st, "background-color") or self.css_bg.get(t, "")
+            self._cur_style_col = self._extract_inline_color(st, "color") or self.css_col.get(t, "")
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
-        if t in ("script", "style", "noscript", "svg") and self._skip > 0:
+        if t == "style":
+            self._in_style = False
+            self._parse_mini_css("".join(self._style_buf))
+            return
+        if t in ("script", "noscript", "svg") and self._skip > 0:
             self._skip -= 1
             return
         if t == "title":
             self._in_title = False
+        elif t == "form":
+            self._cur_form_action = ""
         elif t == "a":
             self._in_a = False
             self._cur_href = ""
         elif t == "button":
             self._in_btn = False
+        elif t == "textarea" and self._in_textarea:
+            self._in_textarea = False
+            self.items.append(self._ta_meta)
+        elif t == "option" and self._in_option:
+            self._in_option = False
+        elif t == "select" and self._in_select:
+            self._in_select = False
+            self.items.append(self._sel_meta)
         elif t == self._cur_tag:
             self._cur_tag = ""
 
     def handle_data(self, data: str) -> None:
+        if self._in_style:
+            self._style_buf.append(data)
+            return
         if self._skip > 0:
             return
         txt = re.sub(r"\s+", " ", data).strip()
@@ -2044,14 +2187,22 @@ class _LiteHTMLParser(html.parser.HTMLParser):
         if self._in_title:
             self.title += txt
             return
+        if self._in_textarea:
+            self._ta_meta["text"] = (self._ta_meta["text"] + " " + txt).strip()
+            return
+        if self._in_option and self._in_select:
+            self._sel_meta["opts"].append(txt)
+            if self._opt_sel or not self._sel_meta["text"]:
+                self._sel_meta["text"] = txt
+            return
         if self._in_a:
             self.items.append({"kind": "a", "text": txt, "href": self._cur_href})
         elif self._in_btn:
-            self.items.append({"kind": "btn", "text": txt, "href": ""})
+            self.items.append({"kind": "btn", "text": txt, "bg": getattr(self, "_btn_bg", "#1a73e8"), "action": self._cur_form_action})
         elif self._cur_tag in ("h1", "h2", "h3"):
-            self.items.append({"kind": self._cur_tag, "text": txt, "href": ""})
+            self.items.append({"kind": self._cur_tag, "text": txt, "col": getattr(self, "_cur_style_col", "")})
         else:
-            self.items.append({"kind": "p", "text": txt, "href": ""})
+            self.items.append({"kind": "p", "text": txt, "bg": getattr(self, "_cur_style_bg", ""), "col": getattr(self, "_cur_style_col", "")})
 
 
 class _LiteTab:
@@ -2075,18 +2226,34 @@ class _LiteTab:
     def refresh_meta(self) -> None:
         pass
 
+    def _hex_rgb(self, hx: str, fallback: tuple[int, int, int]) -> tuple[int, int, int]:
+        s = (hx or "").strip()
+        if re.match(r"^#[0-9a-fA-F]{6}$", s):
+            return (int(s[1:3], 16), int(s[3:5], 16), int(s[5:7], 16))
+        return fallback
+
     def _load_html(self, html_text: str, url: str) -> None:
         p = _LiteHTMLParser()
         try:
             p.feed(html_text)
         except Exception:
             pass
+        self.bg_hex = p.bg_hex
         self.url = url
         self.title = (p.title or url)[:24] or "無題"
-        self.items = p.items or [{"kind": "p", "text": re.sub(r"<[^>]+>", " ", html_text)[:400], "href": ""}]
+        self.items = p.items or [{"kind": "p", "text": re.sub(r"<[^>]+>", " ", html_text)[:400]}]
+        self.input_values = {}
+        self.checked_state: dict[str, bool] = {}
         self.scroll_y = 0
         self.scroll_pos = 0
         self.scroll_max = 1000 if len(self.items) > 10 else 0
+        for it in self.items:
+            k = it.get("key", "")
+            if it.get("kind") in ("input", "textarea", "select") and k:
+                if it.get("text"):
+                    self.input_values[k] = str(it["text"])
+                if it.get("itype") in ("checkbox", "radio"):
+                    self.checked_state[k] = bool(it.get("checked"))
 
     def _lite_search_html(self, query: str, ctx: Any) -> str:
         """Fetch search results via DuckDuckGo HTML -> Lite -> Japanese Wikipedia OpenSearch."""
@@ -2223,61 +2390,137 @@ class _LiteTab:
         self.hist_idx = len(self.history) - 1
 
     def render_png(self, vp_w: int, vp_h: int) -> Image.Image:
-        img = Image.new("RGB", (vp_w, vp_h), (248, 250, 252))
+        bg_rgb = self._hex_rgb(getattr(self, "bg_hex", "#f8fafc"), (248, 250, 252))
+        img = Image.new("RGB", (vp_w, vp_h), bg_rgb)
         draw = ImageDraw.Draw(img)
         f_h1 = _load_lite_font(17)
         f_h2 = _load_lite_font(14)
         f_body = _load_lite_font(12)
+        f_sm = _load_lite_font(10)
         self.hitboxes = []
-        y = 10 - self.scroll_y
         pad_x = 14
         max_w = vp_w - pad_x * 2
         draw.rectangle([0, 0, vp_w, 24], fill=(232, 240, 254))
-        _draw_lite_text(img, draw, (10, 5), f"Lite Mode: {self.title}", (26, 115, 232), f_body, 12)
+        _draw_lite_text(img, draw, (10, 5), f"ScratchChrome 3.0 Lite: {self.title}", (26, 115, 232), f_body, 12)
         y = 32 - self.scroll_y
         total_h = 32
-        for it in self.items:
-            kind = it["kind"]
-            txt = it["text"]
+        for idx, it in enumerate(self.items):
+            kind = it.get("kind", "p")
+            txt = str(it.get("text", ""))
             if kind == "h1":
                 if -30 < y < vp_h:
-                    _draw_lite_text(img, draw, (pad_x, y), txt[:44], (23, 78, 166), f_h1, 17)
-                y += 26
-                total_h += 26
+                    col = self._hex_rgb(it.get("col", ""), (23, 78, 166))
+                    _draw_lite_text(img, draw, (pad_x, y), txt[:44], col, f_h1, 17)
+                y += 28
+                total_h += 28
             elif kind in ("h2", "h3"):
                 if -24 < y < vp_h:
-                    _draw_lite_text(img, draw, (pad_x, y), txt[:52], (11, 87, 208), f_h2, 14)
-                y += 22
-                total_h += 22
+                    col = self._hex_rgb(it.get("col", ""), (11, 87, 208))
+                    _draw_lite_text(img, draw, (pad_x, y), txt[:52], col, f_h2, 14)
+                y += 23
+                total_h += 23
+            elif kind == "hr":
+                if -8 < y < vp_h:
+                    draw.line([pad_x, y + 4, vp_w - pad_x, y + 4], fill=(210, 218, 230), width=1)
+                y += 10
+                total_h += 10
             elif kind == "a":
                 if -22 < y < vp_h:
                     _draw_lite_text(img, draw, (pad_x, y), txt[:54], (26, 115, 232), f_body, 12)
-                    self.hitboxes.append((pad_x, max(0, y), vp_w - pad_x, min(vp_h, y + 18), "a", it["href"]))
-                y += 20
-                total_h += 20
-            elif kind == "btn":
+                    self.hitboxes.append((pad_x, max(0, y), vp_w - pad_x, min(vp_h, y + 18), "a", str(it.get("href", ""))))
+                y += 21
+                total_h += 21
+            elif kind in ("btn", "submit", "reset"):
                 if -28 < y < vp_h:
-                    bw = min(max_w, max(84, len(txt) * 11 + 24))
-                    draw.rounded_rectangle([pad_x, y, pad_x + bw, y + 24], radius=6, fill=(26, 115, 232))
+                    bw = min(max_w, max(86, len(txt) * 11 + 26))
+                    fill_c = self._hex_rgb(it.get("bg", ""), (26, 115, 232))
+                    draw.rounded_rectangle([pad_x, y, pad_x + bw, y + 24], radius=6, fill=fill_c)
                     _draw_lite_text(img, draw, (pad_x + 12, y + 5), txt[:36], (255, 255, 255), f_body, 12)
-                    self.hitboxes.append((pad_x, max(0, y), pad_x + bw, min(vp_h, y + 24), "btn", txt))
+                    hb_kind = "reset" if kind == "reset" else "btn"
+                    self.hitboxes.append((pad_x, max(0, y), pad_x + bw, min(vp_h, y + 24), hb_kind, str(it.get("action", ""))))
                 y += 30
                 total_h += 30
-            elif kind == "input":
-                val = self.input_values.get(it["href"], "")
+            elif kind == "select":
+                key = it.get("key", f"sel_{idx}")
+                val = self.input_values.get(key, txt)
                 if -28 < y < vp_h:
-                    draw.rounded_rectangle([pad_x, y, vp_w - pad_x, y + 24], radius=6, fill=(255, 255, 255), outline=(180, 192, 208))
-                    _draw_lite_text(img, draw, (pad_x + 8, y + 5), (val or txt)[:44], ((31, 36, 48) if val else (130, 140, 155)), f_body, 12)
-                    self.hitboxes.append((pad_x, max(0, y), vp_w - pad_x, min(vp_h, y + 24), "input", it["href"]))
+                    draw.rounded_rectangle([pad_x, y, vp_w - pad_x, y + 24], radius=6, fill=(248, 251, 255), outline=(180, 192, 208))
+                    _draw_lite_text(img, draw, (pad_x + 8, y + 5), (val or "選択...")[:40], (31, 36, 48), f_body, 12)
+                    _draw_lite_text(img, draw, (vp_w - pad_x - 18, y + 5), "▼", (95, 99, 104), f_sm, 10)
+                    self.hitboxes.append((pad_x, max(0, y), vp_w - pad_x, min(vp_h, y + 24), "select", key))
+                y += 30
+                total_h += 30
+            elif kind == "textarea":
+                key = it.get("key", f"ta_{idx}")
+                val = self.input_values.get(key, "")
+                ph = str(it.get("placeholder", "テキスト入力..."))
+                if -56 < y < vp_h:
+                    draw.rounded_rectangle([pad_x, y, vp_w - pad_x, y + 48], radius=6, fill=(255, 255, 255), outline=(180, 192, 208))
+                    _draw_lite_text(img, draw, (pad_x + 8, y + 6), (val or ph)[:44], ((31, 36, 48) if val else (130, 140, 155)), f_body, 12)
+                    self.hitboxes.append((pad_x, max(0, y), vp_w - pad_x, min(vp_h, y + 48), "input", key))
+                y += 54
+                total_h += 54
+            elif kind == "input":
+                itype = it.get("itype", "text")
+                key = it.get("key", f"in_{idx}")
+                val = self.input_values.get(key, "")
+                ph = str(it.get("placeholder", ""))
+                if -28 < y < vp_h:
+                    if itype == "checkbox":
+                        chk = self.checked_state.get(key, bool(it.get("checked")))
+                        if chk:
+                            draw.rounded_rectangle([pad_x, y + 3, pad_x + 16, y + 19], radius=3, fill=(26, 115, 232))
+                            _draw_lite_text(img, draw, (pad_x + 3, y + 3), "✓", (255, 255, 255), f_sm, 10)
+                        else:
+                            draw.rounded_rectangle([pad_x, y + 3, pad_x + 16, y + 19], radius=3, fill=(255, 255, 255), outline=(112, 117, 122))
+                        _draw_lite_text(img, draw, (pad_x + 22, y + 4), (it.get("name") or key), (31, 36, 48), f_body, 12)
+                        self.hitboxes.append((pad_x, max(0, y), pad_x + 160, min(vp_h, y + 22), "checkbox", key))
+                    elif itype == "radio":
+                        chk = self.checked_state.get(key, bool(it.get("checked")))
+                        draw.ellipse([pad_x, y + 3, pad_x + 16, y + 19], outline=(26, 115, 232) if chk else (112, 117, 122), width=2)
+                        if chk:
+                            draw.ellipse([pad_x + 4, y + 7, pad_x + 12, y + 15], fill=(26, 115, 232))
+                        _draw_lite_text(img, draw, (pad_x + 22, y + 4), (val or it.get("name") or key), (31, 36, 48), f_body, 12)
+                        self.hitboxes.append((pad_x, max(0, y), pad_x + 160, min(vp_h, y + 22), "radio", f"{it.get('name','')}|{key}"))
+                    elif itype == "range":
+                        rmin, rmax = float(it.get("min", 0)), float(it.get("max", 100))
+                        if rmax <= rmin:
+                            rmax = rmin + 100.0
+                        try:
+                            rv = float(val or 50)
+                        except ValueError:
+                            rv = (rmin + rmax) / 2.0
+                        pct = max(0.0, min(1.0, (rv - rmin) / (rmax - rmin)))
+                        track_w = max(80, max_w - 46)
+                        draw.rounded_rectangle([pad_x, y + 10, pad_x + track_w, y + 14], radius=2, fill=(218, 220, 224))
+                        draw.rounded_rectangle([pad_x, y + 10, pad_x + int(track_w * pct), y + 14], radius=2, fill=(26, 115, 232))
+                        tx = pad_x + int(track_w * pct)
+                        draw.ellipse([tx - 6, y + 6, tx + 6, y + 18], fill=(26, 115, 232))
+                        _draw_lite_text(img, draw, (pad_x + track_w + 10, y + 5), str(int(round(rv))), (31, 36, 48), f_sm, 10)
+                        self.hitboxes.append((pad_x, max(0, y), pad_x + track_w, min(vp_h, y + 24), "range", f"{key}|{rmin}|{rmax}|{pad_x}|{track_w}"))
+                    elif itype == "color":
+                        sw_rgb = self._hex_rgb(val or "#1a73e8", (26, 115, 232))
+                        draw.rounded_rectangle([pad_x, y + 2, pad_x + 42, y + 22], radius=4, fill=sw_rgb, outline=(95, 99, 104))
+                        _draw_lite_text(img, draw, (pad_x + 50, y + 5), val or "#1a73e8", (31, 36, 48), f_body, 12)
+                        self.hitboxes.append((pad_x, max(0, y), pad_x + 150, min(vp_h, y + 24), "input", key))
+                    else:
+                        draw.rounded_rectangle([pad_x, y, vp_w - pad_x, y + 24], radius=6, fill=(255, 255, 255), outline=(180, 192, 208))
+                        disp = ("●" * min(20, len(val))) if (itype == "password" and val) else (val or ph or itype)
+                        col_t = (31, 36, 48) if val else (130, 140, 155)
+                        _draw_lite_text(img, draw, (pad_x + 8, y + 5), disp[:44], col_t, f_body, 12)
+                        self.hitboxes.append((pad_x, max(0, y), vp_w - pad_x, min(vp_h, y + 24), "input", key))
                 y += 30
                 total_h += 30
             else:
-                # Wrap long lines softly
+                card_bg = self._hex_rgb(it.get("bg", ""), bg_rgb)
+                col_t = self._hex_rgb(it.get("col", ""), (31, 36, 48))
                 chunk_sz = max(24, max_w // 10)
-                for i in range(0, min(len(txt), chunk_sz * 4), chunk_sz):
-                    seg = txt[i : i + chunk_sz]
+                lines = [txt[i : i + chunk_sz] for i in range(0, min(len(txt), chunk_sz * 4), chunk_sz)] or [txt]
+                if card_bg != bg_rgb and -30 < y < vp_h:
+                    draw.rounded_rectangle([pad_x - 4, y - 2, vp_w - pad_x + 4, y + len(lines) * 17 + 2], radius=6, fill=card_bg)
+                for seg in lines:
                     if -20 < y < vp_h:
-                        _draw_lite_text(img, draw, (pad_x, y), seg, (31, 36, 48), f_body, 12)
+                        _draw_lite_text(img, draw, (pad_x, y), seg, col_t, f_body, 12)
                     y += 17
                     total_h += 17
         max_s = max(0, total_h - vp_h)
@@ -2292,15 +2535,49 @@ class _LiteTab:
                     next_url = urllib.parse.urljoin(self.url, data) if self.url.startswith("http") else data
                     self.navigate(next_url)
                     return ""
+                if kind == "checkbox":
+                    self.checked_state[data] = not self.checked_state.get(data, False)
+                    return ""
+                if kind == "radio":
+                    rname, rkey = data.split("|", 1)
+                    for it in self.items:
+                        if it.get("itype") == "radio" and it.get("name") == rname:
+                            self.checked_state[it.get("key", "")] = False
+                    self.checked_state[rkey] = True
+                    return ""
+                if kind == "range":
+                    rkey, rmin_s, rmax_s, px_s, tw_s = data.split("|")
+                    pct = max(0.0, min(1.0, (x - float(px_s)) / max(1.0, float(tw_s))))
+                    rmin, rmax = float(rmin_s), float(rmax_s)
+                    self.input_values[rkey] = str(int(round(rmin + pct * (rmax - rmin))))
+                    return ""
+                if kind == "select":
+                    for it in self.items:
+                        if it.get("kind") == "select" and it.get("key") == data and it.get("opts"):
+                            opts = it["opts"]
+                            cur = self.input_values.get(data, opts[0])
+                            ni = (opts.index(cur) + 1) % len(opts) if cur in opts else 0
+                            self.input_values[data] = opts[ni]
+                            return ""
+                    return ""
+                if kind == "reset":
+                    self.input_values = {}
+                    self.checked_state = {}
+                    return ""
                 if kind == "input":
                     self.active_input_key = data
                     self.prompt_state = "INPUT:" + self.input_values.get(data, "")
                     return self.prompt_state
                 if kind == "btn":
+                    if data and data.startswith(("http://", "https://")):
+                        qs = urllib.parse.urlencode(self.input_values)
+                        sep = "&" if "?" in data else "?"
+                        self.navigate(f"{data}{sep}{qs}" if qs else data)
+                        return ""
                     if self.active_input_key or self.input_values:
-                        q = self.input_values.get(self.active_input_key) or next(iter(self.input_values.values()), "")
-                        if q:
-                            self.navigate(f"https://www.google.com/search?hl=ja&q={urllib.parse.quote(q)}")
+                        q = self.input_values.get("q") or self.input_values.get(self.active_input_key) or next(iter(self.input_values.values()), "")
+                        if q and ("google" in self.url.lower() or "search" in self.url.lower() or "newtab" in self.url.lower()):
+                            self.navigate(f"search://{urllib.parse.quote(q)}")
                             return ""
         return ""
 
@@ -2308,7 +2585,8 @@ class _LiteTab:
         self.prompt_state = ""
         if self.active_input_key:
             self.input_values[self.active_input_key] = text
-        self.navigate(f"https://www.google.com/search?hl=ja&q={urllib.parse.quote(text)}")
+        if self.active_input_key == "q" or "google" in self.url.lower() or "newtab" in self.url.lower():
+            self.navigate(f"search://{urllib.parse.quote(text)}")
 
     def scroll(self, dy: float) -> None:
         self.scroll_y = max(0, self.scroll_y + int(dy))

@@ -392,16 +392,19 @@ def build_gfx_engine(sp: TargetBuilder) -> None:
         sp.set_var("GR_R2", sp.var("GR")),
         sp.set_var("GR_G2", sp.var("GG")),
         sp.set_var("GR_B2", sp.var("GB")),
-        sp.set_var("GR_N", 8),
+        sp.set_var("GR_N", sp.round(sp.div(sp.arg("h"), 5))),
+        sp.if_(sp.lt(sp.var("GR_N"), 10), [sp.set_var("GR_N", 10)]),
+        sp.if_(sp.gt(sp.var("GR_N"), 48), [sp.set_var("GR_N", 48)]),
         sp.set_var("GR_H", sp.div(sp.arg("h"), sp.var("GR_N"))),
-        sp.set_var("RC_X1", sp.add(sp.arg("x"), sp.div(sp.add(sp.var("GR_H"), 1.5), 2))),
-        sp.set_var("RC_X2", sp.sub(sp.add(sp.arg("x"), sp.arg("w")), sp.div(sp.add(sp.var("GR_H"), 1.5), 2))),
+        # Keep pen size thin enough (<= 6px) with full edge stroke so left/right borders stay crisp & flat (no scallops!)
+        sp.set_var("RC_X1", sp.add(sp.arg("x"), 2)),
+        sp.set_var("RC_X2", sp.sub(sp.add(sp.arg("x"), sp.arg("w")), 2)),
         sp.if_(sp.gt(sp.var("RC_X1"), sp.var("RC_X2")), [
             sp.set_var("RC_X1", sp.add(sp.arg("x"), sp.div(sp.arg("w"), 2))),
             sp.set_var("RC_X2", sp.var("RC_X1")),
         ]),
         sp.pen_up(),
-        sp.pen_size(sp.add(sp.var("GR_H"), 1.5)),
+        sp.pen_size(sp.add(sp.var("GR_H"), 1.0)),
         sp.set_var("GR_I", 0),
         sp.repeat(sp.var("GR_N"), [
             sp.set_var("GR_T", sp.div(sp.var("GR_I"), sp.sub(sp.var("GR_N"), 1))),
@@ -507,11 +510,11 @@ def build_gfx_engine(sp: TargetBuilder) -> None:
 
     sp.fill_proc("gfx_char_w", [
         sp.if_else(sp.contains(ASCII_CHARS, sp.arg("ch")), [
-            sp.set_var("GFX_CW", sp.mul(sp.arg("sz"), 0.56)),
-            sp.if_(sp.contains("il.,:;|!'`", sp.arg("ch")), [sp.set_var("GFX_CW", sp.mul(sp.arg("sz"), 0.34))]),
-            sp.if_(sp.contains("mwMW@", sp.arg("ch")), [sp.set_var("GFX_CW", sp.mul(sp.arg("sz"), 0.72))]),
+            sp.set_var("GFX_CW", sp.mul(sp.arg("sz"), 0.58)),
+            sp.if_(sp.contains("il.,:;|!'`/", sp.arg("ch")), [sp.set_var("GFX_CW", sp.mul(sp.arg("sz"), 0.36))]),
+            sp.if_(sp.contains("mwMW@", sp.arg("ch")), [sp.set_var("GFX_CW", sp.mul(sp.arg("sz"), 0.78))]),
         ], [
-            sp.set_var("GFX_CW", sp.mul(sp.arg("sz"), 0.96)),
+            sp.set_var("GFX_CW", sp.mul(sp.arg("sz"), 0.98)),
         ]),
     ])
 

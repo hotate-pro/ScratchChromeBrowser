@@ -453,34 +453,310 @@ _BOILERPLATE_TEXTS = {
 }
 
 
-def _sanitize_style_block(raw_css: str) -> str:
-    """Strip display:none, visibility:hidden, opacity:0, @rules, and var(--...) so sites never blank out."""
-    css = re.sub(r"/\*.*?\*/", "", raw_css, flags=re.S)
-    css = re.sub(r"@[a-zA-Z\-]+[^{;]*(\{[^{}]*(\{[^{}]*\}[^{}]*)*\}|;)", "", css)
-    safe_rules: list[str] = []
-    for m in re.finditer(r"([^{}]+)\{([^{}]+)\}", css):
-        sel = re.sub(r"\s+", " ", m.group(1)).strip()
-        if not sel or sel.startswith(":"):
+_CSS_NAMED_COLORS: dict[str, str] = {
+    "white": "#ffffff", "black": "#000000", "red": "#ff0000", "green": "#008000",
+    "blue": "#0000ff", "yellow": "#ffff00", "cyan": "#00ffff", "magenta": "#ff00ff",
+    "gray": "#808080", "grey": "#808080", "silver": "#c0c0c0", "maroon": "#800000",
+    "olive": "#808000", "lime": "#00ff00", "aqua": "#00ffff", "teal": "#008080",
+    "navy": "#000080", "fuchsia": "#ff00ff", "purple": "#800080", "orange": "#ffa500",
+    "pink": "#ffc0cb", "brown": "#a52a2a", "gold": "#ffd700", "crimson": "#dc143c",
+    "indigo": "#4b0082", "violet": "#ee82ee", "coral": "#ff7f50", "salmon": "#fa8072",
+    "tomato": "#ff6347", "khaki": "#f0e68c", "plum": "#dda0dd", "orchid": "#da70d6",
+    "ivory": "#fffff0", "beige": "#f5f5dc", "linen": "#faf0e6", "snow": "#fffafa",
+    "azure": "#f0ffff", "lavender": "#e6e6fa", "aliceblue": "#f0f8ff",
+    "whitesmoke": "#f5f5f5", "lightgray": "#d3d3d3", "lightgrey": "#d3d3d3",
+    "darkgray": "#a9a9a9", "darkgrey": "#a9a9a9", "dimgray": "#696969",
+    "slategray": "#708090", "slategrey": "#708090", "steelblue": "#4682b4",
+    "royalblue": "#4169e1", "dodgerblue": "#1e90ff", "deepskyblue": "#00bfff",
+    "skyblue": "#87ceeb", "lightblue": "#add8e6", "darkblue": "#00008b",
+    "midnightblue": "#191970", "forestgreen": "#228b22", "seagreen": "#2e8b57",
+    "darkgreen": "#006400", "lightgreen": "#90ee90", "darkred": "#8b0000",
+    "firebrick": "#b22222", "chocolate": "#d2691e", "tan": "#d2b48c",
+    "rebeccapurple": "#663399", "transparent": "transparent",
+}
+
+
+def _normalize_css_color(val: str) -> str:
+    """Normalize CSS color (rgb/rgba/hsl/named/#rgb) into #rrggbb for Scratch & Pillow."""
+    s = (val or "").strip().lower()
+    if not s or s == "transparent":
+        return s
+    if s in _CSS_NAMED_COLORS:
+        return _CSS_NAMED_COLORS[s]
+    m = re.match(r"#([0-9a-f]{3})$", s)
+    if m:
+        h = m.group(1)
+        return "#" + "".join(c * 2 for c in h)
+    m = re.match(r"#([0-9a-f]{6})([0-9a-f]{2})?$", s)
+    if m:
+        return "#" + m.group(1)
+    m = re.match(r"rgba?\(\s*([\d.]+)\s*[,\s]\s*([\d.]+)\s*[,\s]\s*([\d.]+)(?:\s*[,/]\s*([\d.]+))?\s*\)", s)
+    if m:
+        r, g, b = int(float(m.group(1))), int(float(m.group(2))), int(float(m.group(3)))
+        a = float(m.group(4)) if m.group(4) is not None else 1.0
+        if a < 0.08:
+            return "transparent"
+        if a < 0.99:
+            r = int(round(r * a + 255 * (1 - a)))
+            g = int(round(g * a + 255 * (1 - a)))
+            b = int(round(b * a + 255 * (1 - a)))
+        return f"#{max(0, min(255, r)):02x}{max(0, min(255, g)):02x}{max(0, min(255, b)):02x}"
+    m = re.match(r"hsla?\(\s*([\d.]+)\s*,\s*([\d.]+)%\s*,\s*([\d.]+)%", s)
+    if m:
+        import colorsys
+        h = (float(m.group(1)) % 360.0) / 360.0
+        sat = max(0.0, min(1.0, float(m.group(2)) / 100.0))
+        lit = max(0.0, min(1.0, float(m.group(3)) / 100.0))
+        r, g, b = colorsys.hls_to_rgb(h, lit, sat)
+        return f"#{int(round(r * 255)):02x}{int(round(g * 255)):02x}{int(round(b * 255)):02x}"
+    return s
+
+
+def _resolve_css_vars(val: str, root_vars: dict[str, str], depth: int = 0) -> str:
+    if depth > 4 or "var(" not in val:
+        return val
+
+    def _repl(m: re.Match[str]) -> str:
+        inner = m.group(1)
+        if "," in inner:
+            vname, fb = inner.split(",", 1)
+            return root_vars.get(vname.strip(), fb.strip())
+        return root_vars.get(inner.strip(), "")
+
+    out = re.sub(r"var\(\s*([^()]+)\s*\)", _repl, val)
+    return _resolve_css_vars(out, root_vars, depth + 1) if "var(" in out else out
+
+
+class _CSSCascadeEngine:
+    """Lightweight CSS3 cascade & `:root var(--x)` resolver for Chrome-identical layouts."""
+
+    def __init__(self, css_texts: list[str]) -> None:
+        self.root_vars: dict[str, str] = {}
+        self.rules: list[tuple[tuple[int, int, int], str, dict[str, str]]] = []
+        for raw in css_texts:
+            self._parse_stylesheet((raw or "")[:65536])
+
+    def _parse_stylesheet(self, raw_css: str) -> None:
+        css = re.sub(r"/\*.*?\*/", "", raw_css, flags=re.S)
+        css = re.sub(r"@(?:keyframes|font-face|supports|import|charset|namespace)[^{;]*(?:\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}|;)", "", css, flags=re.I)
+        # First pass: collect :root custom properties
+        for m in re.finditer(r":root\s*\{([^{}]+)\}", css, flags=re.I):
+            for decl in m.group(1).split(";"):
+                if ":" not in decl:
+                    continue
+                k, v = decl.split(":", 1)
+                ks = k.strip()
+                if ks.startswith("--"):
+                    self.root_vars[ks] = v.strip()
+        # Second pass: rules
+        for m in re.finditer(r"([^{}]+)\{([^{}]+)\}", css):
+            sels = re.sub(r"\s+", " ", m.group(1)).strip()
+            if not sels or sels.startswith("@"):
+                continue
+            decls: dict[str, str] = {}
+            for part in m.group(2).split(";"):
+                if ":" not in part:
+                    continue
+                k, v = part.split(":", 1)
+                kl = k.strip().lower()
+                if kl not in _ALLOWED_CSS_PROPS and kl not in ("flex-direction", "border-top", "width"):
+                    continue
+                vl = _resolve_css_vars(v.strip(), self.root_vars)
+                if not vl or "url(" in vl.lower():
+                    continue
+                if kl in ("color", "background-color", "border-color"):
+                    vl = _normalize_css_color(vl)
+                elif kl == "background" and "linear-gradient" not in vl.lower():
+                    vl = _normalize_css_color(vl)
+                elif kl == "grid-template-columns":
+                    mr = re.search(r"repeat\(\s*(\d+)", vl, flags=re.I)
+                    if mr:
+                        vl = mr.group(1)
+                    else:
+                        toks = [t for t in vl.split() if t]
+                        if len(toks) >= 2:
+                            vl = str(len(toks))
+                elif kl == "font-size":
+                    mf = re.match(r"([\d.]+)\s*(rem|em|px)", vl, flags=re.I)
+                    if mf:
+                        num = float(mf.group(1))
+                        unit = mf.group(2).lower()
+                        if unit in ("rem", "em"):
+                            num *= 16.0
+                        vl = f"{int(round(max(9, min(32, num))))}px"
+                decls[kl] = vl
+            if not decls:
+                continue
+            for sel in sels.split(","):
+                s = sel.strip()
+                if not s or ":" in s or "::" in s:
+                    continue
+                spec = (s.count("#"), s.count("."), 1 if re.match(r"^[a-zA-Z]", s) else 0)
+                self.rules.append((spec, s, decls))
+
+    def build_compact_css(self, max_chars: int = 1600) -> str:
+        """Emit clean normalized CSS rules compact enough for Scratch's CSS3 engine."""
+        out: list[str] = []
+        used = 0
+        # Keep simple selectors first + body
+        ordered = sorted(self.rules, key=lambda r: (0 if r[1].lower() in ("body", "header", "nav", "main", "footer", "h1", "h2", "a", "button") else 1, -r[0][0], -r[0][1]))
+        for _spec, sel, decls in ordered:
+            # Skip complex attribute/child selectors that Scratch CSS parser doesn't need
+            if "[" in sel or len(sel) > 36:
+                continue
+            body = ";".join(f"{k}:{v}" for k, v in decls.items() if k != "display" or v.lower() != "none")
+            if not body:
+                continue
+            rule = f"{sel}{{{body}}}"
+            if used + len(rule) > max_chars:
+                break
+            out.append(rule)
+            used += len(rule)
+        return "".join(out)
+
+
+_EXT_CSS_CACHE: dict[str, tuple[float, str]] = {}
+_EXT_CSS_LOCK = threading.Lock()
+
+
+def _fetch_external_css(html_text: str, base_url: str, ctx: ssl.SSLContext, ua: str, max_files: int = 3) -> list[str]:
+    """Fetch up to 3 main external `<link rel="stylesheet">` CSS files in parallel with 60s cache."""
+    hrefs: list[str] = []
+    for m in re.finditer(r"<link\b[^>]+>", html_text, flags=re.I):
+        tag = m.group(0)
+        if not re.search(r'rel=["\']?stylesheet', tag, flags=re.I):
             continue
-        decls: list[str] = []
-        for part in m.group(2).split(";"):
-            if ":" not in part:
+        mh = re.search(r'href=["\']([^"\']+)["\']', tag, flags=re.I)
+        if not mh:
+            continue
+        u = urllib.parse.urljoin(base_url, html_mod.unescape(mh.group(1).strip()))
+        ul = u.lower()
+        if any(skip in ul for skip in ("fonts.googleapis", "fontawesome", "bootstrap-icons", "material-icons", "favicon")):
+            continue
+        if u.startswith(("http://", "https://")) and u not in hrefs:
+            hrefs.append(u)
+        if len(hrefs) >= max_files:
+            break
+    if not hrefs:
+        return []
+
+    def _one(css_url: str) -> str:
+        now = time.monotonic()
+        with _EXT_CSS_LOCK:
+            hit = _EXT_CSS_CACHE.get(css_url)
+            if hit and now - hit[0] < 60.0:
+                return hit[1]
+        try:
+            req = urllib.request.Request(css_url, headers={"User-Agent": ua, "Accept": "text/css,*/*;q=0.1"})
+            with urllib.request.urlopen(req, timeout=3.5, context=ctx) as resp:
+                data = resp.read(120_000)
+                if resp.headers.get("Content-Encoding", "").lower() == "gzip":
+                    import gzip
+                    data = gzip.decompress(data)
+            txt = data.decode("utf-8", errors="replace")
+            with _EXT_CSS_LOCK:
+                _EXT_CSS_CACHE[css_url] = (now, txt)
+                if len(_EXT_CSS_CACHE) > 48:
+                    _EXT_CSS_CACHE.pop(next(iter(_EXT_CSS_CACHE)), None)
+            return txt
+        except Exception:
+            return ""
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(hrefs)) as pool:
+        return [c for c in pool.map(_one, hrefs) if c]
+
+
+def _extract_structured_fallback_html(raw_html: str, base_url: str) -> str:
+    """Universal 4-tier extractor for JS/SSR sites: Next.js __NEXT_DATA__, JSON-LD, OpenGraph/Twitter, noscript."""
+    parts: list[str] = []
+    title = ""
+    mt = re.search(r"<title[^>]*>(.*?)</title>", raw_html, flags=re.S | re.I)
+    if mt:
+        title = html_mod.unescape(re.sub(r"<[^>]+>", "", mt.group(1))).strip()
+
+    # 1. Next.js <script id="__NEXT_DATA__">
+    mn = re.search(r'<script[^>]+id=["\']__NEXT_DATA__["\'][^>]*>(.*?)</script>', raw_html, flags=re.S | re.I)
+    if mn:
+        try:
+            nd = json.loads(mn.group(1).strip())
+            found_texts: list[str] = []
+
+            def _walk(obj: Any, depth: int = 0) -> None:
+                if depth > 6 or len(found_texts) >= 24:
+                    return
+                if isinstance(obj, dict):
+                    for k, v in obj.items():
+                        kl = str(k).lower()
+                        if isinstance(v, str) and kl in ("title", "headline", "name", "description", "summary", "body", "excerpt", "content", "subtitle"):
+                            t = re.sub(r"<[^>]+>", " ", v)
+                            t = re.sub(r"\s+", " ", t).strip()
+                            if len(t) >= 8 and t not in found_texts:
+                                found_texts.append(t[:180])
+                        elif kl == "url" and isinstance(v, str) and v.startswith(("http://", "https://")) and not v.endswith((".js", ".css")):
+                            if len(found_texts) < 24:
+                                parts.append(f'<p><a href="{html_mod.escape(v, quote=True)}">{html_mod.escape(v[:52])}</a></p>')
+                        else:
+                            _walk(v, depth + 1)
+                elif isinstance(obj, list):
+                    for it in obj[:16]:
+                        _walk(it, depth + 1)
+
+            _walk(nd)
+            if found_texts:
+                parts.insert(0, f"<h1>{html_mod.escape(title or found_texts[0][:60])}</h1>")
+                for ft in found_texts[:16]:
+                    parts.append(f"<p>{html_mod.escape(ft)}</p>")
+        except Exception:
+            pass
+
+    # 2. Schema.org JSON-LD <script type="application/ld+json">
+    if not parts:
+        for mj in re.finditer(r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>', raw_html, flags=re.S | re.I):
+            try:
+                jd = json.loads(mj.group(1).strip())
+                items = jd if isinstance(jd, list) else [jd]
+                for it in items[:8]:
+                    if not isinstance(it, dict):
+                        continue
+                    hl = str(it.get("headline") or it.get("name") or "").strip()
+                    desc = str(it.get("description") or it.get("articleBody") or "").strip()
+                    if hl:
+                        parts.append(f"<h2>{html_mod.escape(hl[:90])}</h2>")
+                    if desc:
+                        parts.append(f"<p>{html_mod.escape(desc[:260])}</p>")
+                    url_j = str(it.get("url") or "").strip()
+                    if url_j.startswith(("http://", "https://")):
+                        parts.append(f'<a href="{html_mod.escape(url_j, quote=True)}">元ページを開く</a>')
+            except Exception:
                 continue
-            k, v = part.split(":", 1)
-            kl, vl = k.strip().lower(), v.strip()
-            if kl not in _ALLOWED_CSS_PROPS:
-                continue
-            if "var(" in vl.lower() or "url(" in vl.lower():
-                continue
-            if kl == "display" and vl.lower() == "none":
-                continue
-            if kl in ("visibility", "opacity") and vl.lower() in ("hidden", "0"):
-                continue
-            decls.append(f"{kl}:{vl}")
-        if decls:
-            safe_rules.append(f"{sel}{{{';'.join(decls)}}}")
-    out = "".join(safe_rules)
-    return out[:360]
+
+    # 3. OpenGraph / Twitter Card meta tags
+    if not parts:
+        og_t = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']', raw_html, flags=re.I)
+        og_d = re.search(r'<meta[^>]+(?:property=["\']og:description["\']|name=["\']description["\'])[^>]+content=["\']([^"\']+)["\']', raw_html, flags=re.I)
+        tw_t = re.search(r'<meta[^>]+name=["\']twitter:title["\'][^>]+content=["\']([^"\']+)["\']', raw_html, flags=re.I)
+        if og_t or tw_t:
+            t_use = html_mod.unescape((og_t or tw_t).group(1)).strip()
+            parts.append(f"<h1>{html_mod.escape(t_use[:90])}</h1>")
+            if not title:
+                title = t_use
+        if og_d:
+            d_use = html_mod.unescape(og_d.group(1)).strip()
+            parts.append(f"<p>{html_mod.escape(d_use[:280])}</p>")
+
+    if not parts:
+        return ""
+    return (
+        f"<html><head><title>{html_mod.escape((title or base_url)[:32])}</title>"
+        f"<style>body{{background:#f8fafc;color:#1f2430;padding:8px;}}p{{background:#ffffff;border:1px solid #e2e8f0;border-radius:6px;padding:6px;margin:4px;}}</style>"
+        f"</head><body>{''.join(parts)}<a href=\"chrome://newtab\">ホームへ戻る</a></body></html>"
+    )
+
+
+def _sanitize_style_block(raw_css: str) -> str:
+    """Parse CSS rules cleanly with `:root var(--x)` resolution and color normalization."""
+    eng = _CSSCascadeEngine([raw_css])
+    return eng.build_compact_css(max_chars=1400)
 
 
 def _visible_text_len(html_fragment: str) -> int:
@@ -987,7 +1263,7 @@ class CompactHTMLFetcher:
         self._cache: dict[tuple[str, int], tuple[float, tuple[str, str, str, str]]] = {}
         self._cache_lock = threading.Lock()
 
-    def fetch_compact_html_with_raw(self, query_or_url: str, max_chars: int = 12000) -> tuple[str, str, str, str]:
+    def fetch_compact_html_with_raw(self, query_or_url: str, max_chars: int = 18000) -> tuple[str, str, str, str]:
         """Returns `(resolved_url, title, compact_html, raw_html)` with 30s in-memory cache."""
         raw = (query_or_url or "").strip()
         if not raw:
@@ -1008,7 +1284,7 @@ class CompactHTMLFetcher:
                     self._cache.pop(oldest, None)
         return res
 
-    def fetch_compact_html(self, query_or_url: str, max_chars: int = 12000) -> tuple[str, str, str]:
+    def fetch_compact_html(self, query_or_url: str, max_chars: int = 18000) -> tuple[str, str, str]:
         """Returns `(resolved_url, title, compact_html)` with 30s in-memory cache."""
         final_url, title, compact_html, _ = self.fetch_compact_html_with_raw(query_or_url, max_chars=max_chars)
         return final_url, title, compact_html
@@ -1050,7 +1326,7 @@ class CompactHTMLFetcher:
             pass
         return []
 
-    def _fetch_uncached(self, raw: str, max_chars: int = 12000) -> tuple[str, str, str, str]:
+    def _fetch_uncached(self, raw: str, max_chars: int = 18000) -> tuple[str, str, str, str]:
         raw = (raw or "").strip()
         if raw.startswith(("MHTML_FB1", "MHTML_V")):
             hint_html = (
@@ -1140,19 +1416,50 @@ class CompactHTMLFetcher:
         url = raw if raw.startswith(("http://", "https://")) else "https://" + raw
         try:
             def _fetch_decoded(target_url: str) -> tuple[str, str]:
-                ua = self.WIKI_USER_AGENT if "wikipedia.org" in target_url.lower() else self.USER_AGENT
-                r = urllib.request.Request(
-                    target_url,
-                    headers={
-                        "User-Agent": ua,
-                        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                        "Accept-Language": "ja,en-US;q=0.9,en;q=0.8,ko;q=0.6,zh-CN;q=0.6",
-                    },
+                import gzip as _gzip
+                import zlib as _zlib
+                ua_list = (
+                    (self.WIKI_USER_AGENT,)
+                    if "wikipedia.org" in target_url.lower()
+                    else (
+                        self.USER_AGENT,
+                        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
+                    )
                 )
-                with urllib.request.urlopen(r, timeout=10, context=ctx) as resp:
-                    ct = (resp.headers.get("Content-Type") or "").lower()
-                    rb = resp.read(400_000)
-                    furl = resp.geturl() or target_url
+                last_err: Exception | None = None
+                for ua_try in ua_list:
+                    try:
+                        r = urllib.request.Request(
+                            target_url,
+                            headers={
+                                "User-Agent": ua_try,
+                                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                                "Accept-Language": "ja,en-US;q=0.9,en;q=0.8,ko;q=0.6,zh-CN;q=0.6",
+                                "Accept-Encoding": "gzip, deflate",
+                            },
+                        )
+                        with urllib.request.urlopen(r, timeout=10, context=ctx) as resp:
+                            ct = (resp.headers.get("Content-Type") or "").lower()
+                            ce = (resp.headers.get("Content-Encoding") or "").lower()
+                            rb = resp.read(500_000)
+                            furl = resp.geturl() or target_url
+                        if ce == "gzip":
+                            rb = _gzip.decompress(rb)
+                        elif ce == "deflate":
+                            try:
+                                rb = _zlib.decompress(rb)
+                            except Exception:
+                                rb = _zlib.decompress(rb, -_zlib.MAX_WBITS)
+                        break
+                    except urllib.error.HTTPError as he:
+                        last_err = he
+                        if he.code in (403, 406) and ua_try != ua_list[-1]:
+                            continue
+                        raise
+                else:
+                    if last_err:
+                        raise last_err
+                    rb, ct, furl = b"", "", target_url
                 m_hdr = re.search(r"charset=([^\s;]+)", ct)
                 enc_cand = m_hdr.group(1).strip().strip("\"'") if m_hdr else ""
                 if not enc_cand:
@@ -1209,6 +1516,12 @@ class CompactHTMLFetcher:
             parser.feed(parse_source)
             title, compact = parser.build()
 
+            # Fetch up to 3 external CSS stylesheets in parallel and inject normalized rules
+            ext_css_list = _fetch_external_css(html_text, final_url, ctx, self.USER_AGENT, max_files=3)
+            inline_css_list = re.findall(r"<style\b[^>]*>(.*?)</style>", html_text, flags=re.S | re.I)
+            css_cascade = _CSSCascadeEngine(ext_css_list + inline_css_list)
+            compact_css = css_cascade.build_compact_css(max_chars=1600)
+
             # Retry on full raw HTML (including <noscript> text) if extracted visible text is nearly empty
             if _visible_text_len(compact.replace("ホームへ戻る", "")) < 40 and parse_source != html_text:
                 raw_fallback = re.sub(r"</?noscript\b[^>]*>", " ", html_text, flags=re.I)
@@ -1217,6 +1530,18 @@ class CompactHTMLFetcher:
                 fb_title, fb_compact = parser_fb.build()
                 if _visible_text_len(fb_compact.replace("ホームへ戻る", "")) > _visible_text_len(compact.replace("ホームへ戻る", "")):
                     title, compact, parser = fb_title, fb_compact, parser_fb
+
+            # Universal structured fallback: Next.js __NEXT_DATA__, JSON-LD, OpenGraph/Twitter
+            if _visible_text_len(compact.replace("ホームへ戻る", "")) < 45:
+                struct_html = _extract_structured_fallback_html(html_text, final_url)
+                if struct_html and _visible_text_len(struct_html) > _visible_text_len(compact.replace("ホームへ戻る", "")):
+                    compact = struct_html[:max_chars]
+
+            # Merge normalized external/root CSS into compact HTML <style>
+            if compact_css and "<style>" in compact and len(compact) + len(compact_css) < max_chars + 1200:
+                compact = compact.replace("<style>", f"<style>{compact_css}", 1)
+            elif compact_css and "</head>" in compact and len(compact) + len(compact_css) < max_chars + 1200:
+                compact = compact.replace("</head>", f"<style>{compact_css}</style></head>", 1)
 
             # Support classic <frameset> / <frame src="..."> pages with real 2-column Flex layout!
             frame_srcs = re.findall(r'<frame[^>]+src=["\']?([^"\'\s>]+)["\']?', html_text, flags=re.I)
@@ -1383,10 +1708,12 @@ def start_healthcheck_server(port: int, info_getter: Callable[[], dict[str, Any]
 
 COMPLEX_SPA_DOMAINS = (
     "youtube.com", "youtu.be", "m.youtube.com",
+    "yahoo.co.jp", "www.yahoo.co.jp",
     "x.com", "twitter.com", "instagram.com", "tiktok.com",
     "twitch.tv", "open.spotify.com", "discord.com", "notion.so",
     "figma.com", "canva.com", "scratch.mit.edu", "turbowarp.org",
     "nicovideo.jp", "bilibili.com", "pixiv.net",
+    "amazon.co.jp", "rakuten.co.jp", "note.com", "qiita.com", "zenn.dev",
     "chatgpt.com", "claude.ai", "maps.google.",
 )
 
@@ -1778,7 +2105,7 @@ def main() -> int:
         default=os.environ.get("RENDER_MODE", "auto"),
         help="auto=Scratch-First + lazy V8 for YouTube/SPAs (default), dom=always Scratch-First, dl/fb=always Chromium",
     )
-    ap.add_argument("--max-dom-chars", type=int, default=int(os.environ.get("MAX_DOM_CHARS", "12000")))
+    ap.add_argument("--max-dom-chars", type=int, default=int(os.environ.get("MAX_DOM_CHARS", "18000")))
     ap.add_argument("--raster-step", type=int, default=2, help="Pixel step for --render-mode fb (2..4)")
     ap.add_argument("--var-delay", type=float, default=None, help="Delay seconds between cloud var sets")
     ap.add_argument("--http-port", type=int, default=8765, help="Internal local HTTP port (dl/fb mode only)")
@@ -1820,11 +2147,17 @@ def main() -> int:
             sc_err = str(status_state["scratch_error"])
             tw_ok = bool(status_state["turbowarp_connected"])
             tw_err = str(status_state["turbowarp_error"])
+        try:
+            cbin = find_chromium_binary()
+        except Exception:
+            cbin = ""
         return {
             "ok": True,
             "service": "ScratchChrome scratchattach Bridge",
             "project_id": args.project_id,
             "render_mode": args.render_mode,
+            "chromium_available": bool(cbin),
+            "chromium_bin": pathlib.Path(cbin).name if cbin else "lite-python",
             "uptime_sec": int(time.monotonic() - started_at),
             "scratch_connected": sc_ok,
             "scratch_error": sc_err,

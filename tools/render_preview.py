@@ -276,6 +276,32 @@ class VisualScratchVM:
             x = to_num(self.eval_inp(inp["NUM"], env))
             if fn == "floor":
                 return math.floor(x)
+            if fn == "ceiling":
+                return math.ceil(x)
+            if fn == "abs":
+                return abs(x)
+            if fn == "sqrt":
+                return math.sqrt(x) if x >= 0 else 0
+            if fn == "sin":
+                return math.sin(math.radians(x))
+            if fn == "cos":
+                return math.cos(math.radians(x))
+            if fn == "tan":
+                return math.tan(math.radians(x))
+            if fn == "asin":
+                return math.degrees(math.asin(max(-1.0, min(1.0, x))))
+            if fn == "acos":
+                return math.degrees(math.acos(max(-1.0, min(1.0, x))))
+            if fn == "atan":
+                return math.degrees(math.atan(x))
+            if fn == "ln":
+                return math.log(x) if x > 0 else 0
+            if fn == "log":
+                return math.log10(x) if x > 0 else 0
+            if fn == "e ^":
+                return math.exp(x)
+            if fn == "10 ^":
+                return 10.0 ** x
             return x
         if op == "sensing_dayssince2000":
             return 9857.38

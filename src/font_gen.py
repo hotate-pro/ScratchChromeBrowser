@@ -101,6 +101,40 @@ def render_glyph_png(ch: str, font: ImageFont.FreeTypeFont | ImageFont.ImageFont
         d.polygon([(6, 9), (18, 9), (12, 16)], fill=255)
     elif ch == "▸":
         d.polygon([(8, 6), (17, 12), (8, 18)], fill=255)
+    elif ch == "📅":
+        d.rounded_rectangle((3, 5, 21, 21), radius=2, outline=255, width=2)
+        d.rectangle((3, 5, 21, 10), fill=255)
+        d.line((8, 3, 8, 7), fill=255, width=2)
+        d.line((16, 3, 16, 7), fill=255, width=2)
+        for rx in (7, 12, 17):
+            for ry in (14, 18):
+                d.ellipse((rx - 1, ry - 1, rx + 1, ry + 1), fill=255)
+    elif ch == "🕒":
+        d.ellipse((3, 3, 21, 21), outline=255, width=2)
+        d.line((12, 12, 12, 7), fill=255, width=2)
+        d.line((12, 12, 17, 12), fill=255, width=2)
+    elif ch == "📝":
+        d.rectangle((4, 3, 18, 21), outline=255, width=2)
+        d.line((7, 8, 15, 8), fill=255, width=2)
+        d.line((7, 12, 15, 12), fill=255, width=2)
+        d.line((7, 16, 12, 16), fill=255, width=2)
+        d.line((14, 18, 21, 11), fill=255, width=3)
+    elif ch == "👁":
+        d.arc((2, 6, 22, 18), 0, 360, fill=255, width=2)
+        d.ellipse((9, 9, 15, 15), fill=255)
+    elif ch == "📋":
+        d.rounded_rectangle((5, 5, 19, 21), radius=2, outline=255, width=2)
+        d.rounded_rectangle((8, 2, 16, 7), radius=1, fill=255)
+        d.line((8, 11, 16, 11), fill=255, width=2)
+        d.line((8, 15, 16, 15), fill=255, width=2)
+    elif ch == "🌐":
+        d.ellipse((3, 3, 21, 21), outline=255, width=2)
+        d.ellipse((8, 3, 16, 21), outline=255, width=2)
+        d.line((3, 12, 21, 12), fill=255, width=2)
+    elif ch == "±":
+        d.line((12, 5, 12, 15), fill=255, width=2)
+        d.line((7, 10, 17, 10), fill=255, width=2)
+        d.line((7, 19, 17, 19), fill=255, width=2)
     else:
         icon_drawn = False
 
@@ -109,12 +143,8 @@ def render_glyph_png(ch: str, font: ImageFont.FreeTypeFont | ImageFont.ImageFont
             bbox = d.textbbox((0, 0), ch, font=font)
             tw = bbox[2] - bbox[0]
             th = bbox[3] - bbox[1]
-            is_ascii = ord(ch) < 128
-            if is_ascii:
-                # Left-aligned with slight padding so narrow ASCII chars stay consistent
-                tx = max(1, (size // 2 - tw) // 2 + 2)
-            else:
-                tx = (size - tw) // 2 - bbox[0]
+            # Always center horizontally so Scratch rotationCenterX=12 aligns identically for ASCII & CJK!
+            tx = (size - tw) // 2 - bbox[0]
             ty = (size - th) // 2 - bbox[1]
             d.text((tx, ty), ch, fill=255, font=font)
         except Exception:

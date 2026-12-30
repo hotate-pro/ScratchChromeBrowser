@@ -29,8 +29,8 @@ body{background:linear-gradient(180deg,#f8fbff,#eef3fd);color:var(--ink);font-si
 <div class="search"><button onclick="browser_omni">🔍 URLを入力 または ウェブ検索...</button><button onclick="html_paste">📋 統合型HTML貼付</button></div>
 <div class="grid">
 <div class="tile"><a href="https://search.scratch.jp">🔍 検索</a><div class="badge">search.jp</div></div>
-<div class="tile"><a href="https://gallery.scratch.jp">🖼 画像</a><div class="badge">gallery.jp</div></div>
-<div class="tile"><a href="https://jslab.scratch.jp">⚡ JSラボ</a><div class="badge">ES2024+</div></div>
+<div class="tile"><a href="https://formslab.scratch.jp">📝 フォーム</a><div class="badge">全Input</div></div>
+<div class="tile"><a href="https://jslab.scratch.jp">⚡ JSラボ</a><div class="badge">V8互換</div></div>
 <div class="tile"><a href="https://css3.scratch.jp">🎨 CSS3</a><div class="badge">HTML5</div></div>
 <div class="tile"><a href="https://news.scratch.jp">📰 ニュース</a><div class="badge">news.jp</div></div>
 <div class="tile"><a href="chrome://editor">💻 編集</a><div class="badge">エディタ</div></div>
@@ -124,39 +124,105 @@ console.log("Gallery Canvas2D rendered");
 </script></body></html>""",
     ),
     (
+        "https://formslab.scratch.jp",
+        "HTML5全Input実験室",
+        """<!DOCTYPE html><html><head><title>HTML5全Input実験室</title>
+<style>
+body{background:linear-gradient(180deg,#f5f8ff,#e9f0fc);color:#1f2430;padding:8px;}
+h1{font-size:17px;color:#0b57d0;margin:4px 0;}
+.card{background:#ffffff;border:1px solid #d0d7e4;border-radius:8px;padding:7px;margin:5px 0;}
+.row{display:flex;gap:6px;margin:4px 0;}
+.lbl{font-size:10px;color:#5f6368;}
+</style></head><body>
+<h1>📝 HTML5 全 Input / フォーム完全対応ラボ</h1>
+<form action="search://" method="get">
+<div class="card">
+<div class="lbl">text / search / password / email / url / tel</div>
+<input id="in_txt" name="q" type="text" placeholder="テキスト入力..." value="">
+<input id="in_srch" name="s" type="search" placeholder="検索キーワード..." value="">
+<input id="in_pw" name="pw" type="password" value="secret12">
+<input id="in_em" name="em" type="email" placeholder="name@example.com" value="">
+</div>
+<div class="card">
+<div class="lbl">number / date / time / color / range / file / hidden</div>
+<input id="in_num" name="age" type="number" min="0" max="120" value="25">
+<input id="in_dt" name="day" type="date" value="2026-12-30">
+<input id="in_tm" name="tm" type="time" value="14:30">
+<input id="in_col" name="color" type="color" value="#1a73e8">
+<input id="in_rng" name="vol" type="range" min="0" max="100" step="5" value="65">
+<input id="in_file" name="file" type="file" value="">
+<input name="csrf" type="hidden" value="sc30_ok">
+</div>
+<div class="card">
+<div class="lbl">checkbox / radio (排他) / select / textarea</div>
+<input id="in_chk" name="agree" type="checkbox" checked>利用規約に同意する
+<div class="row">
+<input name="plan" type="radio" value="free" checked>無料
+<input name="plan" type="radio" value="pro">プロ
+<input name="plan" type="radio" value="biz">法人
+</div>
+<select id="in_sel" name="lang">
+<option value="ja" selected>日本語</option>
+<option value="en">English</option>
+<option value="ko">한국어</option>
+</select>
+<textarea id="in_ta" name="note" placeholder="複数行メモを入力..."></textarea>
+</div>
+<div class="row">
+<input type="submit" value="送信 (GETシリアライズ)">
+<input type="reset" value="リセット">
+</div>
+</form>
+</body></html>""",
+    ),
+    (
         "https://jslab.scratch.jp",
-        "JSラボ ES2024+",
-        """<!DOCTYPE html><html><head><title>JSラボ ES2024+</title>
+        "JSラボ V8互換",
+        """<!DOCTYPE html><html><head><title>JSラボ V8互換</title>
 <style>
 body{background:#181a20;color:#e8eaed;padding:8px;}
-h1{color:#8ab4f8;font-size:17px;margin:4px 0;}
-.box{background:#23262f;border:1px solid #3c4043;border-radius:8px;padding:7px;margin:5px 0;font-size:11px;}
-.ok{color:#81c995;font-weight:bold;}
+h1{color:#8ab4f8;font-size:16px;margin:4px 0;}
+.box{background:#23262f;border:1px solid #3c4043;border-radius:8px;padding:6px;margin:4px 0;font-size:10px;}
 </style></head><body>
-<h1>⚡ Modern JS (ES6–ES2024+) 実行ラボ</h1>
+<h1>⚡ V8互換 汎用JSエンジン ライブ検証</h1>
 <div id="out1" class="box">実行待機中...</div>
 <div id="out2" class="box">実行待機中...</div>
 <div id="out3" class="box">実行待機中...</div>
-<div class="box"><button onclick="runDemo()">▶ もう一度JSを実行</button></div>
+<div id="out4" class="box">実行待機中...</div>
+<div id="out5" class="box">実行待機中...</div>
+<div id="secret" class="box" style="display:none">display:none で非表示</div>
+<div class="box"><button onclick="runLab()">▶ もう一度JSを実行</button><button onclick="toggleSecret()">👁 非表示要素を切替</button></div>
 <script>
-class Vec {
-  constructor(x, y) { this.x = x; this.y = y; }
-  len() { return Math.round(Math.sqrt(this.x * this.x + this.y * this.y)); }
+function calcTri(n) {
+  let acc = 0;
+  for (let i = 1; i <= n; i++) {
+    acc += i;
+  }
+  return acc;
 }
-function runDemo() {
-  const nums = [1, 2, 3, 4, 5];
-  const doubled = nums.map(n => n * 2);
-  const sum = nums.filter(n => n % 2 === 1).reduce((a, b) => a + b, 0);
-  const obj = { a: 42, b: null };
-  const safe = obj.b ?? "既定値";
-  const v = new Vec(3, 4);
-  document.getElementById("out1").textContent = `map/reduce: [${doubled.join(",")}] sum=${sum}`;
-  document.getElementById("out2").textContent = `class Vec(3,4).len=${v.len()} | ?? => ${safe}`;
-  const j = JSON.stringify({ ok: true, v: 2024 });
-  document.getElementById("out3").textContent = `JSON: ${j}`;
-  console.log("JS Lab OK:", sum, v.len(), j);
+function runLab() {
+  const nums = [2, 3, 4, 5, 6];
+  const sq = nums.map(x => x * x);
+  const big = nums.filter(x => x >= 4);
+  const sum = nums.reduce((a, b) => a + b, 0);
+  const tri = calcTri(10);
+  const obj = { ok: true, ver: 3 };
+  const j = JSON.stringify(obj);
+  const root = Math.sqrt(144);
+  localStorage.setItem("sc_ver", "3.0");
+  const lv = localStorage.getItem("sc_ver");
+  document.getElementById("out1").textContent = `map/filter: [${sq.join(",")}] / [${big.join(",")}]`;
+  document.getElementById("out2").textContent = `reduce sum=${sum} | for calcTri(10)=${tri}`;
+  document.getElementById("out3").textContent = `Math.sqrt(144)=${root} | 2**5=${2 ** 5}`;
+  document.getElementById("out4").textContent = `JSON=${j} | LS=${lv}`;
+  const grade = tri === 55 ? "ALL PASS" : "CHECK";
+  document.getElementById("out5").textContent = `判定: ${grade} (ハードコード無し実演算)`;
+  console.log("JSLab:", grade, sum, tri, j);
 }
-runDemo();
+function toggleSecret() {
+  document.getElementById("secret").style.display = "block";
+}
+runLab();
 </script></body></html>""",
     ),
     (
@@ -486,6 +552,9 @@ def collect_required_chars() -> set[str]:
         "軋む歪む捻る捏ねる掬う濯ぐ漱ぐ紡ぐ綴る絆繋紐釘鋏鋸鑿鉋槌釜鍋"
         "壺甕盃椀箸膳箪笥襖障子畳軒庇瓦棟梁柱桁垂木梯子欄干縁側床間"
     ):
+        chars.add(ch)
+    # Guaranteed UI & HTML5 form vector icons
+    for ch in "📅🕒📝👁📋±🔍🌐★☀＋－×←→↻✓●○▼▶▾▸▲":
         chars.add(ch)
     # Extra UI & all built-in site text
     for ch in EXTRA_UI_TEXT:

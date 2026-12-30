@@ -28,6 +28,7 @@ def build_browser_ui(sp: TargetBuilder) -> None:
     # Bookmarks bar
     st.add_list("BM_URLS", [
         "chrome://newtab",
+        "https://formslab.scratch.jp",
         "https://corp.scratch.jp",
         "https://gallery.scratch.jp",
         "https://jslab.scratch.jp",
@@ -36,7 +37,7 @@ def build_browser_ui(sp: TargetBuilder) -> None:
         "chrome://mhtml",
     ])
     st.add_list("BM_TITLES", [
-        "ホーム", "企業HP", "画像", "JSラボ", "CSS3", "HTML貼付", "MHTML",
+        "ホーム", "フォーム", "企業HP", "画像", "JSラボ", "CSS3", "HTML貼付", "MHTML",
     ])
 
     # Exact 10 Cloud variables (Official scratch.mit.edu max cap = 10, max 256 digits each)
@@ -87,6 +88,10 @@ def build_browser_ui(sp: TargetBuilder) -> None:
         "NAV_RAW", "NAV_NORM", "SRCH_I", "SRCH_HITS", "SRCH_Q", "SRCH_M", "SRCH_TMP",
         "CUSTOM_HTML", "RAW_TRIM", "RAW_I", "RAW_L",
         "FS_P", "FS_L", "FS_URL", "FS_ID", "FS_VAL", "FS_NI",
+        "FRM_NI", "FRM_CUR", "FRM_ROOT", "FRM_QS", "FRM_ACT", "FRM_NM", "FRM_V",
+        "FRM_TY", "FRM_IN", "FRM_RAD_N", "FRM_SEL_OPTS", "FRM_SEL_I", "FRM_SEL_BUF",
+        "FRM_SEL_CNT", "FRM_SEL_PICK", "FRM_NUM", "FRM_MIN", "FRM_MAX", "FRM_STEP",
+        "FRM_PCT", "FRM_OC", "FRM_HIT_TY",
     ):
         st.add_var(v, 0)
 
@@ -995,6 +1000,12 @@ def build_browser_ui(sp: TargetBuilder) -> None:
         sp.list_delete_all("UI_ARG"),
         # 1. Slim Tab Strip (y=180..159, 21px)
         sp.call_proc("gfx_rect", [-240, 180, 480, 21, sp.var("UI_BG_STRIP")]),
+        sp.if_(sp.lt(sp.list_len("TAB_URLS"), 1), [
+            sp.list_add("TAB_URLS", "chrome://newtab"),
+            sp.list_add("TAB_TITLES", "新しいタブ"),
+            sp.list_add("TAB_SCROLL", 0),
+            sp.set_var("ACTIVE_TAB", 1),
+        ]),
         sp.set_var("UI_N", sp.list_len("TAB_URLS")),
         sp.set_var("UI_TAB_W", sp.div(420, sp.var("UI_N"))),
         sp.if_(sp.gt(sp.var("UI_TAB_W"), 126), [sp.set_var("UI_TAB_W", 126)]),
@@ -1310,15 +1321,188 @@ def build_browser_ui(sp: TargetBuilder) -> None:
                             sp.list_replace("DOM_OPEN", sp.var("ACT_NI"), sp.sub(1, sp.item_of("DOM_OPEN", sp.var("ACT_NI")))),
                             sp.set_var("DIRTY", 1),
                         ], [
-                            sp.if_else(sp.eq(sp.item_of("HIT_TYPE", sp.var("HIT_I")), "input"), [
+                            sp.set_var("FRM_HIT_TY", sp.item_of("HIT_TYPE", sp.var("HIT_I"))),
+                            sp.if_else(sp.eq(sp.var("FRM_HIT_TY"), "range"), [
+                                # 1-click proportional range slider snapped to step
+                                sp.set_var("ACT_NI", sp.item_of("HIT_DATA", sp.var("HIT_I"))),
+                                sp.set_var("FRM_MIN", sp.add(sp.item_of("DOM_MIN", sp.var("ACT_NI")), 0)),
+                                sp.set_var("FRM_MAX", sp.add(sp.item_of("DOM_MAX", sp.var("ACT_NI")), 0)),
+                                sp.if_(sp.lnot(sp.gt(sp.var("FRM_MAX"), sp.var("FRM_MIN"))), [sp.set_var("FRM_MAX", sp.add(sp.var("FRM_MIN"), 100))]),
+                                sp.set_var("FRM_STEP", sp.add(sp.item_of("DOM_STEP", sp.var("ACT_NI")), 0)),
+                                sp.if_(sp.lnot(sp.gt(sp.var("FRM_STEP"), 0)), [sp.set_var("FRM_STEP", 1)]),
+                                sp.set_var("FRM_PCT", sp.div(sp.sub(sp.arg("mx"), sp.add(sp.item_of("LAY_X", sp.var("ACT_NI")), 6)), sp.sub(sp.item_of("LAY_W", sp.var("ACT_NI")), 44))),
+                                sp.if_(sp.lt(sp.var("FRM_PCT"), 0), [sp.set_var("FRM_PCT", 0)]),
+                                sp.if_(sp.gt(sp.var("FRM_PCT"), 1), [sp.set_var("FRM_PCT", 1)]),
+                                sp.set_var("FRM_NUM", sp.add(sp.var("FRM_MIN"), sp.mul(sp.round(sp.div(sp.mul(sp.var("FRM_PCT"), sp.sub(sp.var("FRM_MAX"), sp.var("FRM_MIN"))), sp.var("FRM_STEP"))), sp.var("FRM_STEP")))),
+                                sp.if_(sp.lt(sp.var("FRM_NUM"), sp.var("FRM_MIN")), [sp.set_var("FRM_NUM", sp.var("FRM_MIN"))]),
+                                sp.if_(sp.gt(sp.var("FRM_NUM"), sp.var("FRM_MAX")), [sp.set_var("FRM_NUM", sp.var("FRM_MAX"))]),
+                                sp.list_replace("DOM_VAL", sp.var("ACT_NI"), sp.var("FRM_NUM")),
+                                sp.set_var("FRM_OC", sp.item_of("DOM_ONCHANGE", sp.var("ACT_NI"))),
+                                sp.if_(sp.gt(sp.length(sp.var("FRM_OC")), 0), [sp.call_proc("js_exec_block", [sp.var("FRM_OC")])]),
+                                sp.set_var("DIRTY", 1),
+                            ], [
+                            sp.if_else(sp.eq(sp.var("FRM_HIT_TY"), "select"), [
+                                # Numbered dropdown selection
+                                sp.set_var("ACT_NI", sp.item_of("HIT_DATA", sp.var("HIT_I"))),
+                                sp.set_var("FRM_SEL_OPTS", sp.item_of("DOM_OPTS", sp.var("ACT_NI"))),
+                                sp.ask_and_wait(sp.join("番号または文字で選択 (", sp.join(sp.var("FRM_SEL_OPTS"), "):"))),
+                                sp.if_(sp.gt(sp.length(sp.answer()), 0), [
+                                    sp.set_var("FRM_SEL_PICK", sp.answer()),
+                                    sp.set_var("FRM_NUM", sp.add(sp.var("FRM_SEL_PICK"), 0)),
+                                    sp.if_else(sp.gt(sp.var("FRM_NUM"), 0), [
+                                        # Walk 1-based option index separated by |
+                                        sp.set_var("FRM_SEL_I", 1),
+                                        sp.set_var("FRM_SEL_CNT", 1),
+                                        sp.set_var("FRM_SEL_BUF", ""),
+                                        sp.repeat_until(sp.gt(sp.var("FRM_SEL_I"), sp.length(sp.var("FRM_SEL_OPTS"))), [
+                                            sp.if_else(sp.eq(sp.letter_of(sp.var("FRM_SEL_I"), sp.var("FRM_SEL_OPTS")), "|"), [
+                                                sp.if_(sp.eq(sp.var("FRM_SEL_CNT"), sp.var("FRM_NUM")), [
+                                                    sp.set_var("FRM_SEL_PICK", sp.var("FRM_SEL_BUF")),
+                                                ]),
+                                                sp.set_var("FRM_SEL_BUF", ""),
+                                                sp.change_var("FRM_SEL_CNT", 1),
+                                            ], [
+                                                sp.set_var("FRM_SEL_BUF", sp.join(sp.var("FRM_SEL_BUF"), sp.letter_of(sp.var("FRM_SEL_I"), sp.var("FRM_SEL_OPTS")))),
+                                            ]),
+                                            sp.change_var("FRM_SEL_I", 1),
+                                        ]),
+                                        sp.if_(sp.eq(sp.var("FRM_SEL_CNT"), sp.var("FRM_NUM")), [
+                                            sp.set_var("FRM_SEL_PICK", sp.var("FRM_SEL_BUF")),
+                                        ]),
+                                    ], []),
+                                    sp.list_replace("DOM_VAL", sp.var("ACT_NI"), sp.var("FRM_SEL_PICK")),
+                                    sp.set_var("FRM_OC", sp.item_of("DOM_ONCHANGE", sp.var("ACT_NI"))),
+                                    sp.if_(sp.gt(sp.length(sp.var("FRM_OC")), 0), [sp.call_proc("js_exec_block", [sp.var("FRM_OC")])]),
+                                    sp.set_var("DIRTY", 1),
+                                ]),
+                            ], [
+                            sp.if_else(sp.eq(sp.var("FRM_HIT_TY"), "form_submit_node"), [
+                                sp.set_var("ACT_NI", sp.item_of("HIT_DATA", sp.var("HIT_I"))),
+                                sp.set_var("FRM_OC", sp.item_of("DOM_ONCLICK", sp.var("ACT_NI"))),
+                                sp.if_(sp.gt(sp.length(sp.var("FRM_OC")), 0), [sp.call_proc("js_call_onclick", [sp.var("FRM_OC")])]),
+                                # Walk ancestor <form>
+                                sp.set_var("FRM_ROOT", 0),
+                                sp.set_var("FRM_CUR", sp.item_of("DOM_PARENT", sp.var("ACT_NI"))),
+                                sp.repeat_until(sp.lor(sp.lt(sp.var("FRM_CUR"), 1), sp.gt(sp.var("FRM_ROOT"), 0)), [
+                                    sp.if_(sp.eq(sp.item_of("DOM_TAG", sp.var("FRM_CUR")), "form"), [sp.set_var("FRM_ROOT", sp.var("FRM_CUR"))]),
+                                    sp.set_var("FRM_CUR", sp.item_of("DOM_PARENT", sp.var("FRM_CUR"))),
+                                ]),
+                                sp.set_var("FRM_ACT", ""),
+                                sp.if_(sp.gt(sp.var("FRM_ROOT"), 0), [sp.set_var("FRM_ACT", sp.item_of("DOM_ACTION", sp.var("FRM_ROOT")))]),
+                                # Serialize all named inputs/textareas/selects inside form (or whole page)
+                                sp.set_var("FRM_QS", ""),
+                                sp.set_var("FRM_NI", 1),
+                                sp.repeat(sp.list_len("DOM_TAG"), [
+                                    sp.if_(sp.contains("|input|textarea|select|", sp.join_all("|", sp.item_of("DOM_TAG", sp.var("FRM_NI")), "|")), [
+                                        sp.set_var("FRM_IN", 0),
+                                        sp.if_else(sp.eq(sp.var("FRM_ROOT"), 0), [
+                                            sp.set_var("FRM_IN", 1),
+                                        ], [
+                                            sp.set_var("FRM_CUR", sp.item_of("DOM_PARENT", sp.var("FRM_NI"))),
+                                            sp.repeat_until(sp.lor(sp.lt(sp.var("FRM_CUR"), 1), sp.eq(sp.var("FRM_IN"), 1)), [
+                                                sp.if_(sp.eq(sp.var("FRM_CUR"), sp.var("FRM_ROOT")), [sp.set_var("FRM_IN", 1)]),
+                                                sp.set_var("FRM_CUR", sp.item_of("DOM_PARENT", sp.var("FRM_CUR"))),
+                                            ]),
+                                        ]),
+                                        sp.set_var("FRM_NM", sp.item_of("DOM_NAME", sp.var("FRM_NI"))),
+                                        sp.if_(sp.land(sp.eq(sp.var("FRM_IN"), 1), sp.gt(sp.length(sp.var("FRM_NM")), 0)), [
+                                            sp.set_var("FRM_TY", sp.item_of("DOM_TYPE", sp.var("FRM_NI"))),
+                                            sp.if_else(sp.lor(sp.eq(sp.var("FRM_TY"), "checkbox"), sp.eq(sp.var("FRM_TY"), "radio")), [
+                                                sp.if_(sp.eq(sp.item_of("DOM_OPEN", sp.var("FRM_NI")), 1), [
+                                                    sp.if_(sp.gt(sp.length(sp.var("FRM_QS")), 0), [sp.set_var("FRM_QS", sp.join(sp.var("FRM_QS"), "&"))]),
+                                                    sp.set_var("FRM_QS", sp.join_all(sp.var("FRM_QS"), sp.var("FRM_NM"), "=", sp.item_of("DOM_VAL", sp.var("FRM_NI")))),
+                                                ]),
+                                            ], [
+                                                sp.if_(sp.lnot(sp.contains("|submit|reset|button|", sp.join_all("|", sp.var("FRM_TY"), "|"))), [
+                                                    sp.if_(sp.gt(sp.length(sp.var("FRM_QS")), 0), [sp.set_var("FRM_QS", sp.join(sp.var("FRM_QS"), "&"))]),
+                                                    sp.set_var("FRM_QS", sp.join_all(sp.var("FRM_QS"), sp.var("FRM_NM"), "=", sp.item_of("DOM_VAL", sp.var("FRM_NI")))),
+                                                ]),
+                                            ]),
+                                        ]),
+                                    ]),
+                                    sp.change_var("FRM_NI", 1),
+                                ]),
+                                sp.call_proc("js_console_log", ["INFO", sp.join("FORM SUBMIT: ", sp.var("FRM_QS"))]),
+                                sp.if_else(sp.gt(sp.length(sp.var("FRM_ACT")), 0), [
+                                    sp.if_else(sp.contains(sp.var("FRM_ACT"), "?"), [
+                                        sp.call_proc("browser_navigate_input", [sp.join_all(sp.var("FRM_ACT"), "&", sp.var("FRM_QS"))]),
+                                    ], [
+                                        sp.call_proc("browser_navigate_input", [sp.join_all(sp.var("FRM_ACT"), "?", sp.var("FRM_QS"))]),
+                                    ]),
+                                ], [
+                                    sp.set_var("DIRTY", 1),
+                                ]),
+                            ], [
+                            sp.if_else(sp.eq(sp.var("FRM_HIT_TY"), "form_reset_node"), [
+                                sp.set_var("ACT_NI", sp.item_of("HIT_DATA", sp.var("HIT_I"))),
+                                sp.set_var("FRM_NI", 1),
+                                sp.repeat(sp.list_len("DOM_TAG"), [
+                                    sp.if_(sp.contains("|input|textarea|select|", sp.join_all("|", sp.item_of("DOM_TAG", sp.var("FRM_NI")), "|")), [
+                                        sp.list_replace("DOM_VAL", sp.var("FRM_NI"), sp.item_of("DOM_DEFVAL", sp.var("FRM_NI"))),
+                                        sp.if_(sp.lor(sp.eq(sp.item_of("DOM_TYPE", sp.var("FRM_NI")), "checkbox"), sp.eq(sp.item_of("DOM_TYPE", sp.var("FRM_NI")), "radio")), [
+                                            sp.list_replace("DOM_OPEN", sp.var("FRM_NI"), 0),
+                                        ]),
+                                    ]),
+                                    sp.change_var("FRM_NI", 1),
+                                ]),
+                                sp.call_proc("js_console_log", ["INFO", "フォームをリセットしました"]),
+                                sp.set_var("DIRTY", 1),
+                            ], [
+                            sp.if_else(sp.eq(sp.var("FRM_HIT_TY"), "input"), [
                                 sp.set_var("ACT_NI", sp.item_of("HIT_DATA", sp.var("HIT_I"))),
                                 sp.set_var("ACT_TYPE", sp.item_of("DOM_TYPE", sp.var("ACT_NI"))),
-                                sp.if_else(sp.lor(sp.eq(sp.var("ACT_TYPE"), "checkbox"), sp.eq(sp.var("ACT_TYPE"), "radio")), [
+                                sp.if_else(sp.eq(sp.var("ACT_TYPE"), "checkbox"), [
                                     sp.list_replace("DOM_OPEN", sp.var("ACT_NI"), sp.sub(1, sp.item_of("DOM_OPEN", sp.var("ACT_NI")))),
                                 ], [
-                                    sp.ask_and_wait("入力値を変更:"),
-                                    sp.list_replace("DOM_VAL", sp.var("ACT_NI"), sp.answer()),
+                                    sp.if_else(sp.eq(sp.var("ACT_TYPE"), "radio"), [
+                                        # Mutual exclusion across same name attribute!
+                                        sp.set_var("FRM_RAD_N", sp.item_of("DOM_NAME", sp.var("ACT_NI"))),
+                                        sp.if_(sp.gt(sp.length(sp.var("FRM_RAD_N")), 0), [
+                                            sp.set_var("FRM_NI", 1),
+                                            sp.repeat(sp.list_len("DOM_TAG"), [
+                                                sp.if_(sp.land(sp.eq(sp.item_of("DOM_TYPE", sp.var("FRM_NI")), "radio"), sp.eq(sp.item_of("DOM_NAME", sp.var("FRM_NI")), sp.var("FRM_RAD_N"))), [
+                                                    sp.list_replace("DOM_OPEN", sp.var("FRM_NI"), 0),
+                                                ]),
+                                                sp.change_var("FRM_NI", 1),
+                                            ]),
+                                        ]),
+                                        sp.list_replace("DOM_OPEN", sp.var("ACT_NI"), 1),
+                                    ], [
+                                        sp.if_else(sp.eq(sp.var("ACT_TYPE"), "color"), [
+                                            sp.ask_and_wait("色を入力 (#rrggbb 例: #ff5722):"),
+                                        ], [
+                                            sp.if_else(sp.eq(sp.var("ACT_TYPE"), "number"), [
+                                                sp.ask_and_wait(sp.join_all("数値を入力 (", sp.item_of("DOM_MIN", sp.var("ACT_NI")), "〜", sp.item_of("DOM_MAX", sp.var("ACT_NI")), "):")),
+                                            ], [
+                                                sp.if_else(sp.contains("|date|datetime-local|month|week|", sp.join_all("|", sp.var("ACT_TYPE"), "|")), [
+                                                    sp.ask_and_wait("日付を入力 (例: 2026-12-30):"),
+                                                ], [
+                                                    sp.if_else(sp.eq(sp.var("ACT_TYPE"), "time"), [
+                                                        sp.ask_and_wait("時刻を入力 (例: 14:30):"),
+                                                    ], [
+                                                        sp.if_else(sp.eq(sp.var("ACT_TYPE"), "file"), [
+                                                            sp.ask_and_wait("ファイル名を入力 (例: photo.png):"),
+                                                        ], [
+                                                            sp.ask_and_wait("入力値を変更:"),
+                                                        ]),
+                                                    ]),
+                                                ]),
+                                            ]),
+                                        ]),
+                                        sp.set_var("FRM_V", sp.answer()),
+                                        sp.if_(sp.eq(sp.var("ACT_TYPE"), "number"), [
+                                            sp.set_var("FRM_NUM", sp.add(sp.var("FRM_V"), 0)),
+                                            sp.set_var("FRM_MIN", sp.add(sp.item_of("DOM_MIN", sp.var("ACT_NI")), 0)),
+                                            sp.set_var("FRM_MAX", sp.add(sp.item_of("DOM_MAX", sp.var("ACT_NI")), 0)),
+                                            sp.if_(sp.lt(sp.var("FRM_NUM"), sp.var("FRM_MIN")), [sp.set_var("FRM_NUM", sp.var("FRM_MIN"))]),
+                                            sp.if_(sp.land(sp.gt(sp.var("FRM_MAX"), sp.var("FRM_MIN")), sp.gt(sp.var("FRM_NUM"), sp.var("FRM_MAX"))), [sp.set_var("FRM_NUM", sp.var("FRM_MAX"))]),
+                                            sp.set_var("FRM_V", sp.var("FRM_NUM")),
+                                        ]),
+                                        sp.list_replace("DOM_VAL", sp.var("ACT_NI"), sp.var("FRM_V")),
+                                    ]),
                                 ]),
+                                sp.set_var("FRM_OC", sp.item_of("DOM_ONCHANGE", sp.var("ACT_NI"))),
+                                sp.if_(sp.gt(sp.length(sp.var("FRM_OC")), 0), [sp.call_proc("js_exec_block", [sp.var("FRM_OC")])]),
                                 sp.set_var("DIRTY", 1),
                             ], [
                                 sp.set_var("GSTR", sp.item_of("HIT_DATA", sp.var("HIT_I"))),
@@ -1402,6 +1586,10 @@ def build_browser_ui(sp: TargetBuilder) -> None:
                                     ]),
                                 ]),
                             ]),
+                            ]),
+                            ]),
+                            ]),
+                            ]),
                         ]),
                     ]),
                     sp.stop_this_script(),
@@ -1415,6 +1603,14 @@ def build_browser_ui(sp: TargetBuilder) -> None:
     sp.fill_proc("browser_init", [
         sp.hide(),
         sp.pen_up(),
+        sp.list_delete_all("TAB_URLS"),
+        sp.list_delete_all("TAB_TITLES"),
+        sp.list_delete_all("TAB_SCROLL"),
+        sp.list_delete_all("HIST_URLS"),
+        sp.list_add("TAB_URLS", "chrome://newtab"),
+        sp.list_add("TAB_TITLES", "新しいタブ"),
+        sp.list_add("TAB_SCROLL", 0),
+        sp.list_add("HIST_URLS", "chrome://newtab"),
         sp.set_var("ACTIVE_TAB", 1),
         sp.set_var("HIST_IDX", 1),
         sp.set_var("DARK_MODE", 0),
@@ -1440,7 +1636,7 @@ def build_browser_ui(sp: TargetBuilder) -> None:
         sp.list_delete_all("CLD_TX_REQ"),
         sp.list_delete_all("CLD_TX_SEQ"),
         sp.list_delete_all("JS_CONSOLE"),
-        sp.call_proc("js_console_log", ["INFO", "ScratchChrome 2.0 起動"]),
+        sp.call_proc("js_console_log", ["INFO", "ScratchChrome 3.0 起動"]),
         sp.call_proc("browser_load_url", ["chrome://newtab", 0]),
         sp.call_proc("browser_redraw", []),
         # Wake up any already-listening Python/scratchattach server immediately
@@ -1451,6 +1647,10 @@ def build_browser_ui(sp: TargetBuilder) -> None:
     sp.when_flag_clicked([
         sp.call_proc("browser_init", []),
         sp.forever([
+            sp.if_(sp.eq(sp.var("JS_NAV_PENDING"), 1), [
+                sp.set_var("JS_NAV_PENDING", 0),
+                sp.call_proc("browser_navigate_input", [sp.var("JS_NAV_URL")]),
+            ]),
             sp.if_(sp.eq(sp.var("JS_FETCH_PENDING"), 1), [
                 sp.set_var("JS_FETCH_PENDING", 0),
                 sp.if_(sp.eq(sp.var("☁ PING"), 0), [

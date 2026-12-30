@@ -185,6 +185,32 @@ class ScratchVM:
             x = to_num(self.eval_inp(inp["NUM"], env))
             if fn == "floor":
                 return math.floor(x)
+            if fn == "ceiling":
+                return math.ceil(x)
+            if fn == "abs":
+                return abs(x)
+            if fn == "sqrt":
+                return math.sqrt(x) if x >= 0 else 0
+            if fn == "sin":
+                return math.sin(math.radians(x))
+            if fn == "cos":
+                return math.cos(math.radians(x))
+            if fn == "tan":
+                return math.tan(math.radians(x))
+            if fn == "asin":
+                return math.degrees(math.asin(max(-1.0, min(1.0, x))))
+            if fn == "acos":
+                return math.degrees(math.acos(max(-1.0, min(1.0, x))))
+            if fn == "atan":
+                return math.degrees(math.atan(x))
+            if fn == "ln":
+                return math.log(x) if x > 0 else 0
+            if fn == "log":
+                return math.log10(x) if x > 0 else 0
+            if fn == "e ^":
+                return math.exp(x)
+            if fn == "10 ^":
+                return 10.0 ** x
             return x
         if op == "sensing_dayssince2000":
             return 9857.5
@@ -299,9 +325,9 @@ def main() -> int:
     assert len(vm.lists["CV_CMD"]) >= 4, f"Expected Canvas2D commands >= 4, got {vm.lists['CV_CMD']}"
     print(f"[Gate 3.3] Gallery + Canvas2D JS OK (CV_CMD={vm.lists['CV_CMD']})")
 
-    # Test 4: Navigate to JS Lab (template literal, ??, JSON, DOM mutation, console.log)
+    # Test 4: Navigate to JS Lab V8 (real map/filter/reduce, for loop, fn return, Math, JSON, localStorage, display:none)
     vm.call("browser_load_url %s %s", ["https://jslab.scratch.jp", 1])
-    assert vm.vars["PAGE_TITLE"] == "JSラボ ES2024+", vm.vars["PAGE_TITLE"]
+    assert vm.vars["PAGE_TITLE"] == "JSラボ V8互換", vm.vars["PAGE_TITLE"]
     assert any("LOG" in str(x) for x in vm.lists["JS_CONSOLE"]), vm.lists["JS_CONSOLE"]
     def dom_text_of(el_id: str) -> str:
         idx = vm.lists["DOM_ID"].index(el_id) if el_id in vm.lists["DOM_ID"] else -1
@@ -309,10 +335,14 @@ def main() -> int:
     out1 = dom_text_of("out1")
     out2 = dom_text_of("out2")
     out3 = dom_text_of("out3")
-    assert "undefined" not in out1 and "sum=9" in out1, f"Bad out1: {out1}"
-    assert "5" in out2 and "既定値" in out2, f"Bad out2: {out2}"
-    assert "2024" in out3, f"Bad out3: {out3}"
-    print(f"[Gate 3.4] JS Lab OK (out1={out1!r}, out2={out2!r}, out3={out3!r})")
+    out4 = dom_text_of("out4")
+    out5 = dom_text_of("out5")
+    assert "4,9,16,25,36" in out1 and "4,5,6" in out1, f"Bad out1: {out1}"
+    assert "sum=20" in out2 and "calcTri(10)=55" in out2, f"Bad out2: {out2}"
+    assert "12" in out3 and "32" in out3, f"Bad out3: {out3}"
+    assert '"ok":true' in out4 and "3.0" in out4, f"Bad out4: {out4}"
+    assert "ALL PASS" in out5, f"Bad out5: {out5}"
+    print(f"[Gate 3.4] JS Lab V8 OK (out1={out1!r}, out2={out2!r}, out3={out3!r}, out4={out4!r}, out5={out5!r})")
 
     # Test 5: Navigate to CSS3 & HTML5 showcase (CSS custom properties var(--brand))
     vm.call("browser_load_url %s %s", ["https://css3.scratch.jp", 1])

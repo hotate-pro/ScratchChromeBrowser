@@ -23,10 +23,12 @@ def build_html_css_engine(sp: TargetBuilder) -> None:
         "DOM_TAG", "DOM_ID", "DOM_CLASS", "DOM_STYLE", "DOM_TEXT",
         "DOM_HREF", "DOM_SRC", "DOM_ONCLICK", "DOM_PARENT", "DOM_W", "DOM_H",
         "DOM_VAL", "DOM_DEPTH", "DOM_TYPE", "DOM_OPEN",
+        "DOM_NAME", "DOM_MIN", "DOM_MAX", "DOM_STEP", "DOM_OPTS",
+        "DOM_PLACE", "DOM_ACTION", "DOM_DEFVAL", "DOM_ONCHANGE",
         # Per-node computed styles
-        "LAY_BG", "LAY_BG2", "LAY_COL", "LAY_BD", "LAY_BDL", "LAY_BDB",
-        "LAY_RAD", "LAY_PAD", "LAY_MAR", "LAY_FS", "LAY_DISP", "LAY_COLS",
-        "LAY_GAP", "LAY_ALIGN", "LAY_SHADOW",
+        "LAY_BG", "LAY_BG2", "LAY_COL", "LAY_BD", "LAY_BDL", "LAY_BDB", "LAY_BDT",
+        "LAY_RAD", "LAY_PAD", "LAY_MAR", "LAY_FS", "LAY_DISP", "LAY_DIR",
+        "LAY_COLS", "LAY_GAP", "LAY_ALIGN", "LAY_SHADOW", "LAY_HIDE", "LAY_W_SPEC",
         # Per-node geometry
         "LAY_X", "LAY_Y", "LAY_W", "LAY_H", "LAY_TH",
         "LAY_CHILD_CNT", "LAY_CUR_Y", "LAY_ROW_COL", "LAY_ROW_MAX",
@@ -45,17 +47,22 @@ def build_html_css_engine(sp: TargetBuilder) -> None:
         "HP", "HL", "HC", "HRAW", "HTAG", "HCLOSE", "HNAME", "HATTR",
         "HID", "HCLS", "HSTY", "HHREF", "HSRC", "HONC", "HW", "HH", "HVAL",
         "HTYPE", "HPLACE", "HCHECK", "HOPEN", "HSKIP", "HSKIP_TAG",
+        "HNAME_ATTR", "HMIN", "HMAX", "HSTEP", "HACT", "HONCH",
+        "HOPT_OPEN", "HOPT_SEL", "HOPT_VAL", "HOPT_CUR",
         "HTXT", "HCUR", "HMODE", "HPARENT", "HDEPTH", "HBUF", "HTEMP", "HTEMP2",
         "CP", "CL", "CC", "CSEL", "CBLK", "CPROP", "CVAR", "CRULE_I",
         "EA_P", "EA_L", "EA_C", "EA_K", "EA_Q",
         "IS_P", "IS_L", "IS_K", "IS_V", "IS_STR",
-        "S_BG", "S_BG2", "S_COL", "S_BD", "S_BDL", "S_BDB", "S_RAD", "S_PAD",
-        "S_MAR", "S_FS", "S_DISP", "S_COLS", "S_GAP", "S_ALIGN", "S_SHADOW",
+        "S_BG", "S_BG2", "S_COL", "S_BD", "S_BDL", "S_BDB", "S_BDT", "S_RAD", "S_PAD",
+        "S_MAR", "S_FS", "S_DISP", "S_DIR", "S_COLS", "S_GAP", "S_ALIGN", "S_SHADOW",
+        "S_HIDE", "S_W_SPEC",
         "PAGE_TITLE", "BODY_BG", "DOC_SCROLL_MAX",
         "VP_TOP", "VP_BOT", "VP_LEFT", "VP_W", "SCROLL_Y",
         "NI", "NN", "NT", "NP", "NW", "NH", "NX", "NY", "NPAD", "NGAP",
         "NCOLS", "NROW", "NMAX", "NCNT", "NDRAW_X", "NDRAW_Y", "NINNER_W",
-        "NTEXT", "NPAR_TAG", "NVIS", "NDET_HIDE", "NLI_IDX",
+        "NTEXT", "NPAR_TAG", "NVIS", "NDET_HIDE", "NLI_IDX", "N_HIDE_CUR",
+        "RNG_MIN", "RNG_MAX", "RNG_VAL", "RNG_PCT", "RNG_TX", "MSK_I", "MSK_STR",
+        "F_TXT", "F_BTN_BG", "F_BTN_FG",
         "DARK_MODE", "DOM_ZOOM", "CT_P", "CT_L", "AD_P", "AD_H", "GOK", "GC1", "GC2",
         "PN_I", "PN_L", "PN_BUF", "CSS_NUM",
         "MAX_DOC_BOT", "NODE_BOT", "HIT_TOP", "HIT_BOT",
@@ -98,6 +105,15 @@ def build_html_css_engine(sp: TargetBuilder) -> None:
         sp.list_delete_all("DOM_DEPTH"),
         sp.list_delete_all("DOM_TYPE"),
         sp.list_delete_all("DOM_OPEN"),
+        sp.list_delete_all("DOM_NAME"),
+        sp.list_delete_all("DOM_MIN"),
+        sp.list_delete_all("DOM_MAX"),
+        sp.list_delete_all("DOM_STEP"),
+        sp.list_delete_all("DOM_OPTS"),
+        sp.list_delete_all("DOM_PLACE"),
+        sp.list_delete_all("DOM_ACTION"),
+        sp.list_delete_all("DOM_DEFVAL"),
+        sp.list_delete_all("DOM_ONCHANGE"),
         sp.list_delete_all("CSS_RAW"),
         sp.list_delete_all("JS_SCRIPTS"),
         sp.list_delete_all("CSS_ANC"),
@@ -273,6 +289,7 @@ def build_html_css_engine(sp: TargetBuilder) -> None:
         sp.set_var("HPARENT", 0),
         sp.set_var("HDEPTH", 0),
         sp.set_var("HSKIP", 0),
+        sp.set_var("HOPT_OPEN", 0),
         sp.repeat_until(sp.gt(sp.var("HP"), sp.var("HL")), [
             sp.set_var("HC", sp.letter_of(sp.var("HP"), sp.var("HRAW"))),
             # Raw-text mode: <script> / <style> / <title> ignore internal '<' until matching close tag!
@@ -385,29 +402,66 @@ def build_html_css_engine(sp: TargetBuilder) -> None:
                                             sp.call_proc("css_trim", [sp.var("HBUF")]),
                                             sp.if_(sp.gt(sp.length(sp.var("HTEMP")), 0), [
                                                 sp.call_proc("dom_decode_entities", [sp.var("HTEMP")]),
-                                                sp.if_(sp.gt(sp.list_len("DOM_TAG"), 0), [
-                                                    sp.set_var("HCUR", sp.var("HPARENT")),
-                                                    sp.if_(sp.lt(sp.var("HCUR"), 1), [sp.set_var("HCUR", sp.list_len("DOM_TAG"))]),
-                                                    sp.if_else(sp.eq(sp.item_of("DOM_TEXT", sp.var("HCUR")), ""), [
-                                                        sp.list_replace("DOM_TEXT", sp.var("HCUR"), sp.var("HTXT")),
-                                                    ], [
-                                                        sp.list_replace("DOM_TEXT", sp.var("HCUR"), sp.join_all(sp.item_of("DOM_TEXT", sp.var("HCUR")), " ", sp.var("HTXT"))),
+                                                sp.if_else(sp.eq(sp.var("HOPT_OPEN"), 1), [
+                                                    # Append <option> text to enclosing <select> DOM_OPTS
+                                                    sp.if_(sp.gt(sp.var("HPARENT"), 0), [
+                                                        sp.set_var("HOPT_CUR", sp.var("HTXT")),
+                                                        sp.if_else(sp.eq(sp.item_of("DOM_OPTS", sp.var("HPARENT")), ""), [
+                                                            sp.list_replace("DOM_OPTS", sp.var("HPARENT"), sp.var("HOPT_CUR")),
+                                                            sp.list_replace("DOM_VAL", sp.var("HPARENT"), sp.var("HOPT_CUR")),
+                                                            sp.list_replace("DOM_DEFVAL", sp.var("HPARENT"), sp.var("HOPT_CUR")),
+                                                        ], [
+                                                            sp.list_replace("DOM_OPTS", sp.var("HPARENT"), sp.join_all(sp.item_of("DOM_OPTS", sp.var("HPARENT")), "|", sp.var("HOPT_CUR"))),
+                                                        ]),
+                                                        sp.if_(sp.eq(sp.var("HOPT_SEL"), 1), [
+                                                            sp.list_replace("DOM_VAL", sp.var("HPARENT"), sp.var("HOPT_CUR")),
+                                                            sp.list_replace("DOM_DEFVAL", sp.var("HPARENT"), sp.var("HOPT_CUR")),
+                                                        ]),
+                                                    ]),
+                                                ], [
+                                                    sp.if_(sp.gt(sp.list_len("DOM_TAG"), 0), [
+                                                        sp.set_var("HCUR", sp.var("HPARENT")),
+                                                        sp.if_(sp.lt(sp.var("HCUR"), 1), [sp.set_var("HCUR", sp.list_len("DOM_TAG"))]),
+                                                        sp.if_else(sp.eq(sp.item_of("DOM_TAG", sp.var("HCUR")), "textarea"), [
+                                                            sp.list_replace("DOM_VAL", sp.var("HCUR"), sp.var("HTXT")),
+                                                            sp.list_replace("DOM_DEFVAL", sp.var("HCUR"), sp.var("HTXT")),
+                                                        ], [
+                                                            sp.if_else(sp.eq(sp.item_of("DOM_TEXT", sp.var("HCUR")), ""), [
+                                                                sp.list_replace("DOM_TEXT", sp.var("HCUR"), sp.var("HTXT")),
+                                                            ], [
+                                                                sp.list_replace("DOM_TEXT", sp.var("HCUR"), sp.join_all(sp.item_of("DOM_TEXT", sp.var("HCUR")), " ", sp.var("HTXT"))),
+                                                            ]),
+                                                        ]),
                                                     ]),
                                                 ]),
                                             ]),
                                             sp.set_var("HBUF", ""),
                                         ]),
                                         sp.if_else(sp.eq(sp.var("HCLOSE"), 1), [
-                                            sp.if_(sp.gt(sp.list_len("DOM_STK"), 0), [
-                                                sp.list_delete("DOM_STK", sp.list_len("DOM_STK")),
-                                                sp.change_var("HDEPTH", -1),
-                                                sp.if_else(sp.gt(sp.list_len("DOM_STK"), 0), [
-                                                    sp.set_var("HPARENT", sp.item_of("DOM_STK", sp.list_len("DOM_STK"))),
-                                                ], [
-                                                    sp.set_var("HPARENT", 0),
+                                            sp.if_else(sp.eq(sp.var("HNAME"), "option"), [
+                                                sp.set_var("HOPT_OPEN", 0),
+                                            ], [
+                                                sp.if_(sp.gt(sp.list_len("DOM_STK"), 0), [
+                                                    sp.list_delete("DOM_STK", sp.list_len("DOM_STK")),
+                                                    sp.change_var("HDEPTH", -1),
+                                                    sp.if_else(sp.gt(sp.list_len("DOM_STK"), 0), [
+                                                        sp.set_var("HPARENT", sp.item_of("DOM_STK", sp.list_len("DOM_STK"))),
+                                                    ], [
+                                                        sp.set_var("HPARENT", 0),
+                                                    ]),
                                                 ]),
                                             ]),
                                         ], [
+                                            sp.if_else(sp.eq(sp.var("HNAME"), "option"), [
+                                                sp.set_var("HOPT_OPEN", 1),
+                                                sp.set_var("HATTR", ""),
+                                                sp.repeat_until(sp.gt(sp.var("CP"), sp.length(sp.var("HTAG"))), [
+                                                    sp.set_var("HATTR", sp.join(sp.var("HATTR"), sp.letter_of(sp.var("CP"), sp.var("HTAG")))),
+                                                    sp.change_var("CP", 1),
+                                                ]),
+                                                sp.set_var("HOPT_SEL", 0),
+                                                sp.if_(sp.contains(sp.var("HATTR"), "selected"), [sp.set_var("HOPT_SEL", 1)]),
+                                            ], [
                                             sp.if_else(sp.contains("|style|script|title|", sp.join_all("|", sp.var("HNAME"), "|")), [
                                                 sp.set_var("HMODE", sp.var("HNAME")),
                                             ], [
@@ -432,21 +486,53 @@ def build_html_css_engine(sp: TargetBuilder) -> None:
                                                     sp.set_var("HSRC", sp.var("HVAL")),
                                                     sp.call_proc("dom_extract_attr", [sp.var("HATTR"), "onclick"]),
                                                     sp.set_var("HONC", sp.var("HVAL")),
+                                                    sp.call_proc("dom_extract_attr", [sp.var("HATTR"), "onchange"]),
+                                                    sp.set_var("HONCH", sp.var("HVAL")),
+                                                    sp.if_(sp.eq(sp.var("HONCH"), ""), [
+                                                        sp.call_proc("dom_extract_attr", [sp.var("HATTR"), "oninput"]),
+                                                        sp.set_var("HONCH", sp.var("HVAL")),
+                                                    ]),
                                                     sp.call_proc("dom_extract_attr", [sp.var("HATTR"), "width"]),
                                                     sp.set_var("HW", sp.var("HVAL")),
                                                     sp.call_proc("dom_extract_attr", [sp.var("HATTR"), "height"]),
                                                     sp.set_var("HH", sp.var("HVAL")),
+                                                    sp.call_proc("dom_extract_attr", [sp.var("HATTR"), "name"]),
+                                                    sp.set_var("HNAME_ATTR", sp.var("HVAL")),
+                                                    sp.call_proc("dom_extract_attr", [sp.var("HATTR"), "action"]),
+                                                    sp.set_var("HACT", sp.var("HVAL")),
                                                     sp.call_proc("dom_extract_attr", [sp.var("HATTR"), "type"]),
                                                     sp.set_var("HTYPE", sp.var("HVAL")),
+                                                    sp.if_(sp.eq(sp.var("HNAME"), "form"), [
+                                                        sp.call_proc("dom_extract_attr", [sp.var("HATTR"), "method"]),
+                                                        sp.set_var("HTYPE", sp.var("HVAL")),
+                                                    ]),
+                                                    sp.if_(sp.land(sp.eq(sp.var("HNAME"), "input"), sp.eq(sp.var("HTYPE"), "")), [
+                                                        sp.set_var("HTYPE", "text"),
+                                                    ]),
+                                                    sp.call_proc("dom_extract_attr", [sp.var("HATTR"), "min"]),
+                                                    sp.set_var("HMIN", sp.var("HVAL")),
+                                                    sp.if_(sp.eq(sp.var("HMIN"), ""), [sp.set_var("HMIN", 0)]),
+                                                    sp.call_proc("dom_extract_attr", [sp.var("HATTR"), "max"]),
+                                                    sp.set_var("HMAX", sp.var("HVAL")),
+                                                    sp.if_(sp.eq(sp.var("HMAX"), ""), [sp.set_var("HMAX", 100)]),
+                                                    sp.call_proc("dom_extract_attr", [sp.var("HATTR"), "step"]),
+                                                    sp.set_var("HSTEP", sp.var("HVAL")),
+                                                    sp.if_(sp.eq(sp.var("HSTEP"), ""), [sp.set_var("HSTEP", 1)]),
                                                     sp.call_proc("dom_extract_attr", [sp.var("HATTR"), "placeholder"]),
                                                     sp.set_var("HPLACE", sp.var("HVAL")),
                                                     sp.call_proc("dom_extract_attr", [sp.var("HATTR"), "value"]),
                                                     sp.set_var("HOPEN", 0),
                                                     sp.if_(sp.contains(sp.var("HATTR"), "checked"), [sp.set_var("HOPEN", 1)]),
                                                     sp.if_(sp.contains(sp.var("HATTR"), "open"), [sp.set_var("HOPEN", 1)]),
-                                                    # If input value is empty, use placeholder
-                                                    sp.if_(sp.land(sp.eq(sp.var("HVAL"), ""), sp.gt(sp.length(sp.var("HPLACE")), 0)), [
-                                                        sp.set_var("HVAL", sp.var("HPLACE")),
+                                                    # Smart defaults per <input> type (keep DOM_PLACE strictly separate from DOM_VAL!)
+                                                    sp.if_(sp.land(sp.eq(sp.var("HNAME"), "input"), sp.eq(sp.var("HVAL"), "")), [
+                                                        sp.if_(sp.eq(sp.var("HTYPE"), "color"), [sp.set_var("HVAL", "#1a73e8")]),
+                                                        sp.if_(sp.eq(sp.var("HTYPE"), "range"), [
+                                                            sp.set_var("HVAL", sp.round(sp.div(sp.add(sp.add(sp.var("HMIN"), 0), sp.add(sp.var("HMAX"), 0)), 2))),
+                                                        ]),
+                                                        sp.if_(sp.lor(sp.eq(sp.var("HTYPE"), "checkbox"), sp.eq(sp.var("HTYPE"), "radio")), [
+                                                            sp.set_var("HVAL", "on"),
+                                                        ]),
                                                     ]),
                                                     sp.list_add("DOM_TAG", sp.var("HNAME")),
                                                     sp.list_add("DOM_ID", sp.var("HID")),
@@ -463,12 +549,22 @@ def build_html_css_engine(sp: TargetBuilder) -> None:
                                                     sp.list_add("DOM_DEPTH", sp.var("HDEPTH")),
                                                     sp.list_add("DOM_TYPE", sp.var("HTYPE")),
                                                     sp.list_add("DOM_OPEN", sp.var("HOPEN")),
+                                                    sp.list_add("DOM_NAME", sp.var("HNAME_ATTR")),
+                                                    sp.list_add("DOM_MIN", sp.var("HMIN")),
+                                                    sp.list_add("DOM_MAX", sp.var("HMAX")),
+                                                    sp.list_add("DOM_STEP", sp.var("HSTEP")),
+                                                    sp.list_add("DOM_OPTS", ""),
+                                                    sp.list_add("DOM_PLACE", sp.var("HPLACE")),
+                                                    sp.list_add("DOM_ACTION", sp.var("HACT")),
+                                                    sp.list_add("DOM_DEFVAL", sp.var("HVAL")),
+                                                    sp.list_add("DOM_ONCHANGE", sp.var("HONCH")),
                                                     sp.if_(sp.lnot(sp.contains(VOID_TAGS, sp.join_all("|", sp.var("HNAME"), "|"))), [
                                                         sp.list_add("DOM_STK", sp.list_len("DOM_TAG")),
                                                         sp.set_var("HPARENT", sp.list_len("DOM_TAG")),
                                                         sp.change_var("HDEPTH", 1),
                                                     ]),
                                                 ]),
+                                            ]),
                                             ]),
                                         ]),
                                     ]),
@@ -703,9 +799,20 @@ def build_html_css_engine(sp: TargetBuilder) -> None:
         sp.if_(sp.eq(sp.var("CPROP"), "margin"), [sp.call_proc("css_parse_num", [sp.var("CVAR")]), sp.set_var("S_MAR", sp.var("CSS_NUM"))]),
         sp.if_(sp.contains(sp.var("CPROP"), "margin-"), [sp.call_proc("css_parse_num", [sp.var("CVAR")]), sp.set_var("S_MAR", sp.var("CSS_NUM"))]),
         sp.if_(sp.eq(sp.var("CPROP"), "font-size"), [sp.call_proc("css_parse_num", [sp.var("CVAR")]), sp.set_var("S_FS", sp.var("CSS_NUM"))]),
-        sp.if_(sp.eq(sp.var("CPROP"), "display"), [sp.set_var("S_DISP", sp.var("CVAR"))]),
+        sp.if_(sp.eq(sp.var("CPROP"), "display"), [
+            sp.set_var("S_DISP", sp.var("CVAR")),
+            sp.if_(sp.contains(sp.var("CVAR"), "none"), [sp.set_var("S_HIDE", 1)]),
+        ]),
         sp.if_(sp.eq(sp.var("CPROP"), "flex-direction"), [
-            sp.if_(sp.contains(sp.var("CVAR"), "column"), [sp.set_var("S_DISP", "block")]),
+            sp.if_else(sp.contains(sp.var("CVAR"), "column"), [
+                sp.set_var("S_DIR", "column"),
+                sp.set_var("S_DISP", "block"),
+            ], [
+                sp.set_var("S_DIR", "row"),
+            ]),
+        ]),
+        sp.if_(sp.eq(sp.var("CPROP"), "width"), [
+            sp.set_var("S_W_SPEC", sp.var("CVAR")),
         ]),
         sp.if_(sp.eq(sp.var("CPROP"), "border-color"), [
             sp.call_proc("css_extract_hex", [sp.var("CVAR"), 1]),
@@ -740,6 +847,12 @@ def build_html_css_engine(sp: TargetBuilder) -> None:
             sp.if_(sp.contains(sp.var("CVAR"), "#"), [
                 sp.call_proc("css_extract_hex", [sp.var("CVAR"), 1]),
                 sp.set_var("S_BDB", sp.var("HTEMP2")),
+            ]),
+        ]),
+        sp.if_(sp.eq(sp.var("CPROP"), "border-top"), [
+            sp.if_(sp.contains(sp.var("CVAR"), "#"), [
+                sp.call_proc("css_extract_hex", [sp.var("CVAR"), 1]),
+                sp.set_var("S_BDT", sp.var("HTEMP2")),
             ]),
         ]),
     ])
@@ -781,15 +894,19 @@ def build_html_css_engine(sp: TargetBuilder) -> None:
         sp.set_var("S_BD", "none"),
         sp.set_var("S_BDL", "none"),
         sp.set_var("S_BDB", "none"),
+        sp.set_var("S_BDT", "none"),
         sp.set_var("S_RAD", 0),
         sp.set_var("S_PAD", 2),
         sp.set_var("S_MAR", 3),
         sp.set_var("S_FS", 11),
         sp.set_var("S_DISP", "block"),
+        sp.set_var("S_DIR", "row"),
         sp.set_var("S_COLS", 1),
         sp.set_var("S_GAP", 6),
         sp.set_var("S_ALIGN", "left"),
         sp.set_var("S_SHADOW", 0),
+        sp.set_var("S_HIDE", 0),
+        sp.set_var("S_W_SPEC", ""),
         sp.if_(sp.eq(sp.var("DARK_MODE"), 1), [sp.set_var("S_COL", "#e8eaed")]),
         sp.if_(sp.gt(sp.var("NP"), 0), [
             sp.set_var("S_COL", sp.item_of("LAY_COL", sp.var("NP"))),
@@ -939,15 +1056,19 @@ def build_html_css_engine(sp: TargetBuilder) -> None:
         sp.list_delete_all("LAY_BD"),
         sp.list_delete_all("LAY_BDL"),
         sp.list_delete_all("LAY_BDB"),
+        sp.list_delete_all("LAY_BDT"),
         sp.list_delete_all("LAY_RAD"),
         sp.list_delete_all("LAY_PAD"),
         sp.list_delete_all("LAY_MAR"),
         sp.list_delete_all("LAY_FS"),
         sp.list_delete_all("LAY_DISP"),
+        sp.list_delete_all("LAY_DIR"),
         sp.list_delete_all("LAY_COLS"),
         sp.list_delete_all("LAY_GAP"),
         sp.list_delete_all("LAY_ALIGN"),
         sp.list_delete_all("LAY_SHADOW"),
+        sp.list_delete_all("LAY_HIDE"),
+        sp.list_delete_all("LAY_W_SPEC"),
         sp.list_delete_all("LAY_X"),
         sp.list_delete_all("LAY_Y"),
         sp.list_delete_all("LAY_W"),
@@ -958,14 +1079,27 @@ def build_html_css_engine(sp: TargetBuilder) -> None:
         sp.list_delete_all("LAY_ROW_COL"),
         sp.list_delete_all("LAY_ROW_MAX"),
 
-        # Viewport background
+        # Viewport background (supports solid color or linear-gradient!)
         sp.set_var("GSTR", sp.var("BODY_BG")),
-        sp.if_(sp.contains(sp.var("GSTR"), "linear-gradient"), [sp.set_var("GSTR", "#f4f7fc")]),
         sp.if_(sp.eq(sp.var("GSTR"), ""), [sp.set_var("GSTR", "#ffffff")]),
-        sp.call_proc("gfx_rect", [
-            sp.var("VP_LEFT"), sp.var("VP_TOP"),
-            sp.var("VP_W"), sp.sub(sp.var("VP_TOP"), sp.var("VP_BOT")),
-            sp.var("GSTR"),
+        sp.if_else(sp.contains(sp.var("GSTR"), "linear-gradient"), [
+            sp.call_proc("css_extract_hex", [sp.var("GSTR"), 1]),
+            sp.set_var("GC1", sp.var("HTEMP2")),
+            sp.call_proc("css_extract_hex", [sp.var("GSTR"), sp.var("AD_P")]),
+            sp.set_var("GC2", sp.var("HTEMP2")),
+            sp.if_(sp.eq(sp.var("GC1"), ""), [sp.set_var("GC1", "#f4f7fc")]),
+            sp.if_(sp.eq(sp.var("GC2"), ""), [sp.set_var("GC2", "#e8eef9")]),
+            sp.call_proc("gfx_gradient_rect", [
+                sp.var("VP_LEFT"), sp.var("VP_TOP"),
+                sp.var("VP_W"), sp.sub(sp.var("VP_TOP"), sp.var("VP_BOT")),
+                sp.var("GC1"), sp.var("GC2"),
+            ]),
+        ], [
+            sp.call_proc("gfx_rect", [
+                sp.var("VP_LEFT"), sp.var("VP_TOP"),
+                sp.var("VP_W"), sp.sub(sp.var("VP_TOP"), sp.var("VP_BOT")),
+                sp.var("GSTR"),
+            ]),
         ]),
 
         sp.set_var("NN", sp.list_len("DOM_TAG")),
@@ -988,15 +1122,28 @@ def build_html_css_engine(sp: TargetBuilder) -> None:
             sp.list_add("LAY_BD", sp.var("S_BD")),
             sp.list_add("LAY_BDL", sp.var("S_BDL")),
             sp.list_add("LAY_BDB", sp.var("S_BDB")),
+            sp.list_add("LAY_BDT", sp.var("S_BDT")),
             sp.list_add("LAY_RAD", sp.var("S_RAD")),
             sp.list_add("LAY_PAD", sp.var("S_PAD")),
             sp.list_add("LAY_MAR", sp.var("S_MAR")),
             sp.list_add("LAY_FS", sp.var("S_FS")),
             sp.list_add("LAY_DISP", sp.var("S_DISP")),
+            sp.list_add("LAY_DIR", sp.var("S_DIR")),
             sp.list_add("LAY_COLS", sp.var("S_COLS")),
             sp.list_add("LAY_GAP", sp.var("S_GAP")),
             sp.list_add("LAY_ALIGN", sp.var("S_ALIGN")),
             sp.list_add("LAY_SHADOW", sp.var("S_SHADOW")),
+            sp.set_var("NP", sp.item_of("DOM_PARENT", sp.var("NI"))),
+            sp.set_var("NT", sp.item_of("DOM_TAG", sp.var("NI"))),
+            # Propagate display:none and hide <input type="hidden">
+            sp.if_(sp.land(sp.eq(sp.var("NT"), "input"), sp.eq(sp.item_of("DOM_TYPE", sp.var("NI")), "hidden")), [
+                sp.set_var("S_HIDE", 1),
+            ]),
+            sp.if_(sp.gt(sp.var("NP"), 0), [
+                sp.if_(sp.eq(sp.item_of("LAY_HIDE", sp.var("NP")), 1), [sp.set_var("S_HIDE", 1)]),
+            ]),
+            sp.list_add("LAY_HIDE", sp.var("S_HIDE")),
+            sp.list_add("LAY_W_SPEC", sp.var("S_W_SPEC")),
             sp.list_add("LAY_X", 0),
             sp.list_add("LAY_Y", 0),
             sp.list_add("LAY_W", sp.sub(sp.var("VP_W"), 16)),
@@ -1006,9 +1153,7 @@ def build_html_css_engine(sp: TargetBuilder) -> None:
             sp.list_add("LAY_CUR_Y", 0),
             sp.list_add("LAY_ROW_COL", 0),
             sp.list_add("LAY_ROW_MAX", 0),
-            sp.set_var("NP", sp.item_of("DOM_PARENT", sp.var("NI"))),
-            sp.set_var("NT", sp.item_of("DOM_TAG", sp.var("NI"))),
-            sp.if_(sp.land(sp.gt(sp.var("NP"), 0), sp.lnot(sp.contains(HIDDEN_TAGS, sp.join_all("|", sp.var("NT"), "|")))), [
+            sp.if_(sp.land(sp.gt(sp.var("NP"), 0), sp.land(sp.eq(sp.var("S_HIDE"), 0), sp.lnot(sp.contains(HIDDEN_TAGS, sp.join_all("|", sp.var("NT"), "|"))))), [
                 sp.list_replace("LAY_CHILD_CNT", sp.var("NP"), sp.add(sp.item_of("LAY_CHILD_CNT", sp.var("NP")), 1)),
             ]),
             sp.change_var("NI", 1),
@@ -1024,16 +1169,34 @@ def build_html_css_engine(sp: TargetBuilder) -> None:
             ], [
                 sp.set_var("NINNER_W", sp.sub(sp.item_of("LAY_W", sp.var("NP")), sp.mul(sp.item_of("LAY_PAD", sp.var("NP")), 2))),
                 sp.if_(sp.lt(sp.var("NINNER_W"), 40), [sp.set_var("NINNER_W", 40)]),
-                sp.if_else(sp.lor(sp.eq(sp.item_of("LAY_DISP", sp.var("NP")), "grid"), sp.eq(sp.item_of("LAY_DISP", sp.var("NP")), "flex")), [
+                sp.if_else(sp.lor(sp.eq(sp.item_of("LAY_DISP", sp.var("NP")), "grid"), sp.land(sp.eq(sp.item_of("LAY_DISP", sp.var("NP")), "flex"), sp.lnot(sp.eq(sp.item_of("LAY_DIR", sp.var("NP")), "column")))), [
                     sp.set_var("NCOLS", sp.item_of("LAY_COLS", sp.var("NP"))),
                     sp.if_(sp.eq(sp.item_of("LAY_DISP", sp.var("NP")), "flex"), [
                         sp.set_var("NCOLS", sp.item_of("LAY_CHILD_CNT", sp.var("NP"))),
+                        sp.if_(sp.gt(sp.var("NCOLS"), sp.floor(sp.div(sp.var("NINNER_W"), 54))), [
+                            sp.set_var("NCOLS", sp.floor(sp.div(sp.var("NINNER_W"), 54))),
+                        ]),
                     ]),
-                    sp.if_(sp.lt(sp.var("NCOLS"), 1), [sp.set_var("NCOLS", 2)]),
+                    sp.if_(sp.lt(sp.var("NCOLS"), 1), [sp.set_var("NCOLS", 1)]),
                     sp.set_var("NGAP", sp.item_of("LAY_GAP", sp.var("NP"))),
                     sp.list_replace("LAY_W", sp.var("NI"), sp.div(sp.sub(sp.var("NINNER_W"), sp.mul(sp.sub(sp.var("NCOLS"), 1), sp.var("NGAP"))), sp.var("NCOLS"))),
                 ], [
                     sp.list_replace("LAY_W", sp.var("NI"), sp.var("NINNER_W")),
+                ]),
+                # Apply explicit CSS width (% or px) clamped to inner parent width
+                sp.set_var("S_W_SPEC", sp.item_of("LAY_W_SPEC", sp.var("NI"))),
+                sp.if_(sp.gt(sp.length(sp.var("S_W_SPEC")), 0), [
+                    sp.call_proc("css_parse_num", [sp.var("S_W_SPEC")]),
+                    sp.if_(sp.gt(sp.var("CSS_NUM"), 0), [
+                        sp.if_else(sp.contains(sp.var("S_W_SPEC"), "%"), [
+                            sp.set_var("NW", sp.round(sp.mul(sp.var("NINNER_W"), sp.div(sp.var("CSS_NUM"), 100)))),
+                        ], [
+                            sp.set_var("NW", sp.round(sp.mul(sp.var("CSS_NUM"), sp.var("DOM_ZOOM")))),
+                        ]),
+                        sp.if_(sp.lt(sp.var("NW"), 24), [sp.set_var("NW", 24)]),
+                        sp.if_(sp.gt(sp.var("NW"), sp.var("NINNER_W")), [sp.set_var("NW", sp.var("NINNER_W"))]),
+                        sp.list_replace("LAY_W", sp.var("NI"), sp.var("NW")),
+                    ]),
                 ]),
             ]),
             sp.change_var("NI", 1),
@@ -1046,7 +1209,7 @@ def build_html_css_engine(sp: TargetBuilder) -> None:
             sp.set_var("NP", sp.item_of("DOM_PARENT", sp.var("NI"))),
             sp.set_var("NW", sp.item_of("LAY_W", sp.var("NI"))),
             sp.set_var("NPAD", sp.item_of("LAY_PAD", sp.var("NI"))),
-            sp.set_var("NDET_HIDE", 0),
+            sp.set_var("NDET_HIDE", sp.item_of("LAY_HIDE", sp.var("NI"))),
             sp.if_(sp.gt(sp.var("NP"), 0), [
                 sp.if_(sp.land(sp.eq(sp.item_of("DOM_TAG", sp.var("NP")), "details"), sp.land(sp.eq(sp.item_of("DOM_OPEN", sp.var("NP")), 0), sp.lnot(sp.eq(sp.var("NT"), "summary")))), [
                     sp.set_var("NDET_HIDE", 1),
@@ -1072,9 +1235,20 @@ def build_html_css_engine(sp: TargetBuilder) -> None:
                 ]),
                 sp.if_(sp.lor(sp.eq(sp.var("NT"), "progress"), sp.eq(sp.var("NT"), "meter")), [sp.set_var("NH", 12)]),
                 sp.if_(sp.eq(sp.var("NT"), "hr"), [sp.set_var("NH", 4)]),
-                sp.if_(sp.eq(sp.var("NT"), "input"), [sp.set_var("NH", 15)]),
-                sp.if_(sp.eq(sp.var("NT"), "textarea"), [sp.set_var("NH", 32)]),
-                sp.if_(sp.eq(sp.var("NT"), "select"), [sp.set_var("NH", 15)]),
+                sp.if_(sp.eq(sp.var("NT"), "input"), [
+                    sp.set_var("HTYPE", sp.item_of("DOM_TYPE", sp.var("NI"))),
+                    sp.if_else(sp.eq(sp.var("HTYPE"), "hidden"), [
+                        sp.set_var("NH", 0),
+                    ], [
+                        sp.if_else(sp.eq(sp.var("HTYPE"), "range"), [
+                            sp.set_var("NH", 20),
+                        ], [
+                            sp.set_var("NH", 18),
+                        ]),
+                    ]),
+                ]),
+                sp.if_(sp.eq(sp.var("NT"), "textarea"), [sp.set_var("NH", 44)]),
+                sp.if_(sp.eq(sp.var("NT"), "select"), [sp.set_var("NH", 18)]),
                 sp.if_(sp.lor(sp.eq(sp.var("NT"), "video"), sp.eq(sp.var("NT"), "audio")), [sp.set_var("NH", 20)]),
                 sp.if_(sp.land(sp.gt(sp.length(sp.item_of("DOM_TEXT", sp.var("NI"))), 0), sp.lnot(sp.contains("|img|canvas|progress|meter|hr|input|textarea|select|video|audio|", sp.join_all("|", sp.var("NT"), "|")))), [
                     sp.call_proc("gfx_measure_text", [
@@ -1090,10 +1264,16 @@ def build_html_css_engine(sp: TargetBuilder) -> None:
                 sp.if_(sp.gt(sp.var("NH"), 0), [sp.set_var("NH", sp.add(sp.var("NH"), sp.mul(sp.var("NPAD"), 2)))]),
                 sp.list_replace("LAY_H", sp.var("NI"), sp.var("NH")),
                 sp.if_(sp.land(sp.gt(sp.var("NP"), 0), sp.gt(sp.var("NH"), 0)), [
-                    sp.if_else(sp.lor(sp.eq(sp.item_of("LAY_DISP", sp.var("NP")), "grid"), sp.eq(sp.item_of("LAY_DISP", sp.var("NP")), "flex")), [
+                    sp.if_else(sp.lor(sp.eq(sp.item_of("LAY_DISP", sp.var("NP")), "grid"), sp.land(sp.eq(sp.item_of("LAY_DISP", sp.var("NP")), "flex"), sp.lnot(sp.eq(sp.item_of("LAY_DIR", sp.var("NP")), "column")))), [
+                        sp.set_var("NINNER_W", sp.sub(sp.item_of("LAY_W", sp.var("NP")), sp.mul(sp.item_of("LAY_PAD", sp.var("NP")), 2))),
                         sp.set_var("NCOLS", sp.item_of("LAY_COLS", sp.var("NP"))),
-                        sp.if_(sp.eq(sp.item_of("LAY_DISP", sp.var("NP")), "flex"), [sp.set_var("NCOLS", sp.item_of("LAY_CHILD_CNT", sp.var("NP")))]),
-                        sp.if_(sp.lt(sp.var("NCOLS"), 1), [sp.set_var("NCOLS", 2)]),
+                        sp.if_(sp.eq(sp.item_of("LAY_DISP", sp.var("NP")), "flex"), [
+                            sp.set_var("NCOLS", sp.item_of("LAY_CHILD_CNT", sp.var("NP"))),
+                            sp.if_(sp.gt(sp.var("NCOLS"), sp.floor(sp.div(sp.var("NINNER_W"), 54))), [
+                                sp.set_var("NCOLS", sp.floor(sp.div(sp.var("NINNER_W"), 54))),
+                            ]),
+                        ]),
+                        sp.if_(sp.lt(sp.var("NCOLS"), 1), [sp.set_var("NCOLS", 1)]),
                         sp.set_var("NROW", sp.item_of("LAY_ROW_COL", sp.var("NP"))),
                         sp.set_var("NMAX", sp.item_of("LAY_ROW_MAX", sp.var("NP"))),
                         sp.if_(sp.gt(sp.var("NH"), sp.var("NMAX")), [sp.set_var("NMAX", sp.var("NH"))]),
@@ -1131,7 +1311,7 @@ def build_html_css_engine(sp: TargetBuilder) -> None:
         sp.repeat(sp.var("NN"), [
             sp.set_var("NT", sp.item_of("DOM_TAG", sp.var("NI"))),
             sp.set_var("NP", sp.item_of("DOM_PARENT", sp.var("NI"))),
-            sp.set_var("NDET_HIDE", 0),
+            sp.set_var("NDET_HIDE", sp.item_of("LAY_HIDE", sp.var("NI"))),
             sp.if_(sp.gt(sp.var("NP"), 0), [
                 sp.if_(sp.land(sp.eq(sp.item_of("DOM_TAG", sp.var("NP")), "details"), sp.land(sp.eq(sp.item_of("DOM_OPEN", sp.var("NP")), 0), sp.lnot(sp.eq(sp.var("NT"), "summary")))), [
                     sp.set_var("NDET_HIDE", 1),
@@ -1150,10 +1330,16 @@ def build_html_css_engine(sp: TargetBuilder) -> None:
                         sp.set_var("NX", sp.add(sp.var("VP_LEFT"), 8)),
                         sp.set_var("NY", sp.add(sp.sub(sp.var("VP_TOP"), 8), sp.var("SCROLL_Y"))),
                     ], [
-                        sp.if_else(sp.lor(sp.eq(sp.item_of("LAY_DISP", sp.var("NP")), "grid"), sp.eq(sp.item_of("LAY_DISP", sp.var("NP")), "flex")), [
+                        sp.if_else(sp.lor(sp.eq(sp.item_of("LAY_DISP", sp.var("NP")), "grid"), sp.land(sp.eq(sp.item_of("LAY_DISP", sp.var("NP")), "flex"), sp.lnot(sp.eq(sp.item_of("LAY_DIR", sp.var("NP")), "column")))), [
+                            sp.set_var("NINNER_W", sp.sub(sp.item_of("LAY_W", sp.var("NP")), sp.mul(sp.item_of("LAY_PAD", sp.var("NP")), 2))),
                             sp.set_var("NCOLS", sp.item_of("LAY_COLS", sp.var("NP"))),
-                            sp.if_(sp.eq(sp.item_of("LAY_DISP", sp.var("NP")), "flex"), [sp.set_var("NCOLS", sp.item_of("LAY_CHILD_CNT", sp.var("NP")))]),
-                            sp.if_(sp.lt(sp.var("NCOLS"), 1), [sp.set_var("NCOLS", 2)]),
+                            sp.if_(sp.eq(sp.item_of("LAY_DISP", sp.var("NP")), "flex"), [
+                                sp.set_var("NCOLS", sp.item_of("LAY_CHILD_CNT", sp.var("NP"))),
+                                sp.if_(sp.gt(sp.var("NCOLS"), sp.floor(sp.div(sp.var("NINNER_W"), 54))), [
+                                    sp.set_var("NCOLS", sp.floor(sp.div(sp.var("NINNER_W"), 54))),
+                                ]),
+                            ]),
+                            sp.if_(sp.lt(sp.var("NCOLS"), 1), [sp.set_var("NCOLS", 1)]),
                             sp.set_var("NGAP", sp.item_of("LAY_GAP", sp.var("NP"))),
                             sp.set_var("NROW", sp.item_of("LAY_ROW_COL", sp.var("NP"))),
                             sp.set_var("NX", sp.add(sp.add(sp.item_of("LAY_X", sp.var("NP")), sp.item_of("LAY_PAD", sp.var("NP"))), sp.mul(sp.var("NROW"), sp.add(sp.var("NW"), sp.var("NGAP"))))),
@@ -1209,6 +1395,9 @@ def build_html_css_engine(sp: TargetBuilder) -> None:
                         sp.if_(sp.lnot(sp.eq(sp.item_of("LAY_BDB", sp.var("NI")), "none")), [
                             sp.call_proc("gfx_line", [sp.var("NX"), sp.var("NODE_BOT"), sp.add(sp.var("NX"), sp.var("NW")), sp.var("NODE_BOT"), sp.item_of("LAY_BDB", sp.var("NI")), 1]),
                         ]),
+                        sp.if_(sp.lnot(sp.eq(sp.item_of("LAY_BDT", sp.var("NI")), "none")), [
+                            sp.call_proc("gfx_line", [sp.var("NX"), sp.var("NY"), sp.add(sp.var("NX"), sp.var("NW")), sp.var("NY"), sp.item_of("LAY_BDT", sp.var("NI")), 1]),
+                        ]),
                         # Specialized element rendering
                         sp.if_(sp.eq(sp.var("NT"), "img"), [
                             sp.set_var("HW", sp.mul(sp.add(sp.item_of("DOM_W", sp.var("NI")), 0), sp.var("DOM_ZOOM"))),
@@ -1262,41 +1451,157 @@ def build_html_css_engine(sp: TargetBuilder) -> None:
                         sp.if_(sp.eq(sp.var("NT"), "hr"), [
                             sp.call_proc("gfx_line", [sp.var("NX"), sp.sub(sp.var("NY"), 2), sp.add(sp.var("NX"), sp.var("NW")), sp.sub(sp.var("NY"), 2), "#d8e0ed", 1]),
                         ]),
-                        # Interactive <input>, <textarea>, <select>, <video>/<audio>
+                        # Interactive <input> (ALL 18+ HTML5 types!), <textarea>, <select>, <video>/<audio>
                         sp.if_(sp.eq(sp.var("NT"), "input"), [
                             sp.set_var("HTYPE", sp.item_of("DOM_TYPE", sp.var("NI"))),
                             sp.set_var("DT_CLIP", 1),
-                            sp.if_else(sp.eq(sp.var("HTYPE"), "checkbox"), [
-                                sp.if_else(sp.eq(sp.item_of("DOM_OPEN", sp.var("NI")), 1), [
-                                    sp.set_var("NTEXT", sp.join("[✓] ", sp.item_of("DOM_TEXT", sp.var("NI")))),
-                                ], [
-                                    sp.set_var("NTEXT", sp.join("[ ] ", sp.item_of("DOM_TEXT", sp.var("NI")))),
+                            sp.if_(sp.lnot(sp.eq(sp.var("HTYPE"), "hidden")), [
+                                # Compute common display value vs placeholder
+                                sp.set_var("F_TXT", sp.item_of("DOM_VAL", sp.var("NI"))),
+                                sp.set_var("F_BTN_FG", "#1f2430"),
+                                sp.if_(sp.land(sp.eq(sp.var("F_TXT"), ""), sp.gt(sp.length(sp.item_of("DOM_PLACE", sp.var("NI"))), 0)), [
+                                    sp.set_var("F_TXT", sp.item_of("DOM_PLACE", sp.var("NI"))),
+                                    sp.set_var("F_BTN_FG", "#70757a"),
                                 ]),
-                                sp.call_proc("gfx_draw_text", [sp.var("NTEXT"), sp.add(sp.var("NX"), sp.var("NPAD")), sp.sub(sp.var("NY"), sp.var("NPAD")), sp.sub(sp.var("NW"), 8), "#1a73e8", 10, 1]),
-                            ], [
-                                sp.if_else(sp.eq(sp.var("HTYPE"), "radio"), [
+                                sp.if_else(sp.eq(sp.var("HTYPE"), "checkbox"), [
+                                    # Chrome rounded checkbox
                                     sp.if_else(sp.eq(sp.item_of("DOM_OPEN", sp.var("NI")), 1), [
-                                        sp.set_var("NTEXT", sp.join("(●) ", sp.item_of("DOM_TEXT", sp.var("NI")))),
+                                        sp.call_proc("gfx_round_rect", [sp.add(sp.var("NX"), 3), sp.sub(sp.var("NY"), 2), 13, 13, 3, "#1a73e8"]),
+                                        sp.call_proc("gfx_draw_text", ["✓", sp.add(sp.var("NX"), 5), sp.sub(sp.var("NY"), 2), 11, "#ffffff", 9, 1]),
                                     ], [
-                                        sp.set_var("NTEXT", sp.join("(○) ", sp.item_of("DOM_TEXT", sp.var("NI")))),
+                                        sp.call_proc("gfx_round_rect", [sp.add(sp.var("NX"), 3), sp.sub(sp.var("NY"), 2), 13, 13, 3, "#ffffff"]),
+                                        sp.call_proc("gfx_rect_border", [sp.add(sp.var("NX"), 3), sp.sub(sp.var("NY"), 2), 13, 13, "#70757a", 1]),
                                     ]),
-                                    sp.call_proc("gfx_draw_text", [sp.var("NTEXT"), sp.add(sp.var("NX"), sp.var("NPAD")), sp.sub(sp.var("NY"), sp.var("NPAD")), sp.sub(sp.var("NW"), 8), "#1a73e8", 10, 1]),
+                                    sp.call_proc("gfx_draw_text", [sp.item_of("DOM_TEXT", sp.var("NI")), sp.add(sp.var("NX"), 20), sp.sub(sp.var("NY"), 3), sp.sub(sp.var("NW"), 24), "#1f2430", 10, 1]),
                                 ], [
-                                    sp.call_proc("gfx_draw_text", [sp.item_of("DOM_VAL", sp.var("NI")), sp.add(sp.var("NX"), sp.var("NPAD")), sp.sub(sp.var("NY"), sp.var("NPAD")), sp.sub(sp.var("NW"), 8), "#1f2430", 10, 1]),
+                                    sp.if_else(sp.eq(sp.var("HTYPE"), "radio"), [
+                                        # Chrome circle radio
+                                        sp.if_else(sp.eq(sp.item_of("DOM_OPEN", sp.var("NI")), 1), [
+                                            sp.call_proc("gfx_circle", [sp.add(sp.var("NX"), 9), sp.sub(sp.var("NY"), 8), 6, "#1a73e8"]),
+                                            sp.call_proc("gfx_circle", [sp.add(sp.var("NX"), 9), sp.sub(sp.var("NY"), 8), 3, "#ffffff"]),
+                                        ], [
+                                            sp.call_proc("gfx_circle", [sp.add(sp.var("NX"), 9), sp.sub(sp.var("NY"), 8), 6, "#70757a"]),
+                                            sp.call_proc("gfx_circle", [sp.add(sp.var("NX"), 9), sp.sub(sp.var("NY"), 8), 4.5, "#ffffff"]),
+                                        ]),
+                                        sp.call_proc("gfx_draw_text", [sp.item_of("DOM_TEXT", sp.var("NI")), sp.add(sp.var("NX"), 20), sp.sub(sp.var("NY"), 3), sp.sub(sp.var("NW"), 24), "#1f2430", 10, 1]),
+                                    ], [
+                                        sp.if_else(sp.eq(sp.var("HTYPE"), "range"), [
+                                            # Interactive proportional slider
+                                            sp.set_var("RNG_MIN", sp.add(sp.item_of("DOM_MIN", sp.var("NI")), 0)),
+                                            sp.set_var("RNG_MAX", sp.add(sp.item_of("DOM_MAX", sp.var("NI")), 0)),
+                                            sp.if_(sp.lnot(sp.gt(sp.var("RNG_MAX"), sp.var("RNG_MIN"))), [sp.set_var("RNG_MAX", sp.add(sp.var("RNG_MIN"), 100))]),
+                                            sp.set_var("RNG_VAL", sp.add(sp.item_of("DOM_VAL", sp.var("NI")), 0)),
+                                            sp.set_var("RNG_PCT", sp.div(sp.sub(sp.var("RNG_VAL"), sp.var("RNG_MIN")), sp.sub(sp.var("RNG_MAX"), sp.var("RNG_MIN")))),
+                                            sp.if_(sp.lt(sp.var("RNG_PCT"), 0), [sp.set_var("RNG_PCT", 0)]),
+                                            sp.if_(sp.gt(sp.var("RNG_PCT"), 1), [sp.set_var("RNG_PCT", 1)]),
+                                            sp.set_var("HW", sp.sub(sp.var("NW"), 44)),
+                                            sp.if_(sp.lt(sp.var("HW"), 40), [sp.set_var("HW", 40)]),
+                                            sp.call_proc("gfx_round_rect", [sp.add(sp.var("NX"), 6), sp.sub(sp.var("NY"), 8), sp.var("HW"), 4, 2, "#dadce0"]),
+                                            sp.call_proc("gfx_round_rect", [sp.add(sp.var("NX"), 6), sp.sub(sp.var("NY"), 8), sp.mul(sp.var("HW"), sp.var("RNG_PCT")), 4, 2, "#1a73e8"]),
+                                            sp.set_var("RNG_TX", sp.add(sp.add(sp.var("NX"), 6), sp.mul(sp.var("HW"), sp.var("RNG_PCT")))),
+                                            sp.call_proc("gfx_circle", [sp.var("RNG_TX"), sp.sub(sp.var("NY"), 10), 6, "#1a73e8"]),
+                                            sp.call_proc("gfx_draw_text", [sp.item_of("DOM_VAL", sp.var("NI")), sp.add(sp.add(sp.var("NX"), 12), sp.var("HW")), sp.sub(sp.var("NY"), 4), 30, "#1f2430", 9, 1]),
+                                        ], [
+                                            sp.if_else(sp.eq(sp.var("HTYPE"), "color"), [
+                                                # Live color swatch + hex label
+                                                sp.set_var("F_BTN_BG", sp.item_of("DOM_VAL", sp.var("NI"))),
+                                                sp.if_(sp.eq(sp.var("F_BTN_BG"), ""), [sp.set_var("F_BTN_BG", "#1a73e8")]),
+                                                sp.call_proc("gfx_round_rect", [sp.add(sp.var("NX"), 4), sp.sub(sp.var("NY"), 2), 34, 14, 3, sp.var("F_BTN_BG")]),
+                                                sp.call_proc("gfx_rect_border", [sp.add(sp.var("NX"), 4), sp.sub(sp.var("NY"), 2), 34, 14, "#5f6368", 1]),
+                                                sp.call_proc("gfx_draw_text", [sp.var("F_BTN_BG"), sp.add(sp.var("NX"), 44), sp.sub(sp.var("NY"), 3), sp.sub(sp.var("NW"), 48), "#1f2430", 10, 1]),
+                                            ], [
+                                                sp.if_else(sp.eq(sp.var("HTYPE"), "password"), [
+                                                    # Masked bullet dots
+                                                    sp.if_else(sp.gt(sp.length(sp.item_of("DOM_VAL", sp.var("NI"))), 0), [
+                                                        sp.set_var("MSK_STR", ""),
+                                                        sp.set_var("MSK_I", 1),
+                                                        sp.repeat(sp.length(sp.item_of("DOM_VAL", sp.var("NI"))), [
+                                                            sp.if_(sp.lt(sp.var("MSK_I"), 24), [sp.set_var("MSK_STR", sp.join(sp.var("MSK_STR"), "●"))]),
+                                                            sp.change_var("MSK_I", 1),
+                                                        ]),
+                                                        sp.call_proc("gfx_draw_text", [sp.var("MSK_STR"), sp.add(sp.var("NX"), sp.var("NPAD")), sp.sub(sp.var("NY"), sp.var("NPAD")), sp.sub(sp.var("NW"), 10), "#1f2430", 10, 1]),
+                                                    ], [
+                                                        sp.call_proc("gfx_draw_text", [sp.var("F_TXT"), sp.add(sp.var("NX"), sp.var("NPAD")), sp.sub(sp.var("NY"), sp.var("NPAD")), sp.sub(sp.var("NW"), 10), "#70757a", 10, 1]),
+                                                    ]),
+                                                ], [
+                                                    sp.if_else(sp.contains("|submit|reset|button|image|", sp.join_all("|", sp.var("HTYPE"), "|")), [
+                                                        sp.set_var("F_BTN_BG", "#f1f3f4"),
+                                                        sp.set_var("F_BTN_FG", "#1f2430"),
+                                                        sp.if_(sp.eq(sp.var("HTYPE"), "submit"), [
+                                                            sp.set_var("F_BTN_BG", "#1a73e8"),
+                                                            sp.set_var("F_BTN_FG", "#ffffff"),
+                                                        ]),
+                                                        sp.if_(sp.eq(sp.var("F_TXT"), ""), [
+                                                            sp.set_var("F_TXT", "送信"),
+                                                            sp.if_(sp.eq(sp.var("HTYPE"), "reset"), [sp.set_var("F_TXT", "リセット")]),
+                                                        ]),
+                                                        sp.call_proc("gfx_round_rect", [sp.var("NX"), sp.var("NY"), sp.var("NW"), sp.var("NH"), 5, sp.var("F_BTN_BG")]),
+                                                        sp.call_proc("gfx_draw_text", [sp.var("F_TXT"), sp.add(sp.var("NX"), 8), sp.sub(sp.var("NY"), 3), sp.sub(sp.var("NW"), 14), sp.var("F_BTN_FG"), 10, 1]),
+                                                    ], [
+                                                        sp.if_else(sp.eq(sp.var("HTYPE"), "file"), [
+                                                            sp.call_proc("gfx_round_rect", [sp.add(sp.var("NX"), 3), sp.sub(sp.var("NY"), 2), 76, 14, 3, "#e8eaed"]),
+                                                            sp.call_proc("gfx_draw_text", ["ファイル選択", sp.add(sp.var("NX"), 8), sp.sub(sp.var("NY"), 3), 68, "#1f2430", 8, 1]),
+                                                            sp.if_else(sp.gt(sp.length(sp.item_of("DOM_VAL", sp.var("NI"))), 0), [
+                                                                sp.call_proc("gfx_draw_text", [sp.item_of("DOM_VAL", sp.var("NI")), sp.add(sp.var("NX"), 84), sp.sub(sp.var("NY"), 3), sp.sub(sp.var("NW"), 88), "#1f2430", 9, 1]),
+                                                            ], [
+                                                                sp.call_proc("gfx_draw_text", ["未選択", sp.add(sp.var("NX"), 84), sp.sub(sp.var("NY"), 3), sp.sub(sp.var("NW"), 88), "#70757a", 9, 1]),
+                                                            ]),
+                                                        ], [
+                                                            # text, search, email, url, tel, number, date, time, datetime-local, month, week
+                                                            sp.if_(sp.eq(sp.var("HTYPE"), "search"), [
+                                                                sp.set_var("F_TXT", sp.join("🔍 ", sp.var("F_TXT"))),
+                                                            ]),
+                                                            sp.if_(sp.eq(sp.var("HTYPE"), "number"), [
+                                                                sp.call_proc("gfx_draw_text", ["±", sp.sub(sp.add(sp.var("NX"), sp.var("NW")), 14), sp.sub(sp.var("NY"), 3), 12, "#5f6368", 9, 1]),
+                                                            ]),
+                                                            sp.if_(sp.contains("|date|datetime-local|month|week|", sp.join_all("|", sp.var("HTYPE"), "|")), [
+                                                                sp.if_(sp.eq(sp.var("F_TXT"), ""), [sp.set_var("F_TXT", "YYYY-MM-DD")]),
+                                                                sp.call_proc("gfx_draw_text", ["📅", sp.sub(sp.add(sp.var("NX"), sp.var("NW")), 16), sp.sub(sp.var("NY"), 3), 14, "#5f6368", 9, 1]),
+                                                            ]),
+                                                            sp.if_(sp.eq(sp.var("HTYPE"), "time"), [
+                                                                sp.if_(sp.eq(sp.var("F_TXT"), ""), [sp.set_var("F_TXT", "HH:MM")]),
+                                                                sp.call_proc("gfx_draw_text", ["🕒", sp.sub(sp.add(sp.var("NX"), sp.var("NW")), 16), sp.sub(sp.var("NY"), 3), 14, "#5f6368", 9, 1]),
+                                                            ]),
+                                                            sp.call_proc("gfx_draw_text", [sp.var("F_TXT"), sp.add(sp.var("NX"), sp.var("NPAD")), sp.sub(sp.var("NY"), sp.var("NPAD")), sp.sub(sp.var("NW"), 22), sp.var("F_BTN_FG"), 10, 1]),
+                                                        ]),
+                                                    ]),
+                                                ]),
+                                            ]),
+                                        ]),
+                                    ]),
                                 ]),
+                                sp.set_var("DT_CLIP", 0),
+                                # Hitbox per input type
+                                sp.list_add("HIT_X1", sp.var("NX")),
+                                sp.list_add("HIT_Y1", sp.var("NY")),
+                                sp.list_add("HIT_X2", sp.add(sp.var("NX"), sp.var("NW"))),
+                                sp.list_add("HIT_Y2", sp.var("NODE_BOT")),
+                                sp.if_else(sp.eq(sp.var("HTYPE"), "range"), [
+                                    sp.list_add("HIT_TYPE", "range"),
+                                ], [
+                                    sp.if_else(sp.eq(sp.var("HTYPE"), "submit"), [
+                                        sp.list_add("HIT_TYPE", "form_submit_node"),
+                                    ], [
+                                        sp.if_else(sp.eq(sp.var("HTYPE"), "reset"), [
+                                            sp.list_add("HIT_TYPE", "form_reset_node"),
+                                        ], [
+                                            sp.list_add("HIT_TYPE", "input"),
+                                        ]),
+                                    ]),
+                                ]),
+                                sp.list_add("HIT_DATA", sp.var("NI")),
                             ]),
                             sp.set_var("DT_CLIP", 0),
-                            # Hitbox for input interaction
-                            sp.list_add("HIT_X1", sp.var("NX")),
-                            sp.list_add("HIT_Y1", sp.var("NY")),
-                            sp.list_add("HIT_X2", sp.add(sp.var("NX"), sp.var("NW"))),
-                            sp.list_add("HIT_Y2", sp.var("NODE_BOT")),
-                            sp.list_add("HIT_TYPE", "input"),
-                            sp.list_add("HIT_DATA", sp.var("NI")),
                         ]),
                         sp.if_(sp.eq(sp.var("NT"), "textarea"), [
+                            sp.set_var("F_TXT", sp.item_of("DOM_VAL", sp.var("NI"))),
+                            sp.set_var("F_BTN_FG", "#1f2430"),
+                            sp.if_(sp.land(sp.eq(sp.var("F_TXT"), ""), sp.gt(sp.length(sp.item_of("DOM_PLACE", sp.var("NI"))), 0)), [
+                                sp.set_var("F_TXT", sp.item_of("DOM_PLACE", sp.var("NI"))),
+                                sp.set_var("F_BTN_FG", "#70757a"),
+                            ]),
                             sp.set_var("DT_CLIP", 1),
-                            sp.call_proc("gfx_draw_text", [sp.item_of("DOM_VAL", sp.var("NI")), sp.add(sp.var("NX"), sp.var("NPAD")), sp.sub(sp.var("NY"), sp.var("NPAD")), sp.sub(sp.var("NW"), 10), "#1f2430", 10, 2]),
+                            sp.call_proc("gfx_draw_text", [sp.var("F_TXT"), sp.add(sp.var("NX"), sp.var("NPAD")), sp.sub(sp.var("NY"), sp.var("NPAD")), sp.sub(sp.var("NW"), 10), sp.var("F_BTN_FG"), 10, 3]),
                             sp.set_var("DT_CLIP", 0),
                             sp.list_add("HIT_X1", sp.var("NX")),
                             sp.list_add("HIT_Y1", sp.var("NY")),
@@ -1307,8 +1612,15 @@ def build_html_css_engine(sp: TargetBuilder) -> None:
                         ]),
                         sp.if_(sp.eq(sp.var("NT"), "select"), [
                             sp.set_var("DT_CLIP", 1),
-                            sp.call_proc("gfx_draw_text", [sp.join(sp.item_of("DOM_VAL", sp.var("NI")), " ▼"), sp.add(sp.var("NX"), sp.var("NPAD")), sp.sub(sp.var("NY"), sp.var("NPAD")), sp.sub(sp.var("NW"), 10), "#1f2430", 10, 1]),
+                            sp.call_proc("gfx_draw_text", [sp.item_of("DOM_VAL", sp.var("NI")), sp.add(sp.var("NX"), sp.var("NPAD")), sp.sub(sp.var("NY"), sp.var("NPAD")), sp.sub(sp.var("NW"), 22), "#1f2430", 10, 1]),
+                            sp.call_proc("gfx_draw_text", ["▼", sp.sub(sp.add(sp.var("NX"), sp.var("NW")), 14), sp.sub(sp.var("NY"), sp.var("NPAD")), 12, "#5f6368", 9, 1]),
                             sp.set_var("DT_CLIP", 0),
+                            sp.list_add("HIT_X1", sp.var("NX")),
+                            sp.list_add("HIT_Y1", sp.var("NY")),
+                            sp.list_add("HIT_X2", sp.add(sp.var("NX"), sp.var("NW"))),
+                            sp.list_add("HIT_Y2", sp.var("NODE_BOT")),
+                            sp.list_add("HIT_TYPE", "select"),
+                            sp.list_add("HIT_DATA", sp.var("NI")),
                         ]),
                         sp.if_(sp.lor(sp.eq(sp.var("NT"), "video"), sp.eq(sp.var("NT"), "audio")), [
                             sp.call_proc("gfx_round_rect", [sp.var("NX"), sp.var("NY"), sp.var("NW"), 18, 6, "#1f2430"]),
@@ -1330,7 +1642,7 @@ def build_html_css_engine(sp: TargetBuilder) -> None:
                                 ]),
                             ]),
                             sp.set_var("NDRAW_X", sp.add(sp.var("NX"), sp.var("NPAD"))),
-                            sp.if_(sp.eq(sp.item_of("LAY_ALIGN", sp.var("NI")), "center"), [
+                            sp.if_(sp.lor(sp.eq(sp.item_of("LAY_ALIGN", sp.var("NI")), "center"), sp.eq(sp.item_of("LAY_ALIGN", sp.var("NI")), "right")), [
                                 sp.call_proc("gfx_measure_text", [
                                     sp.var("NTEXT"),
                                     sp.sub(sp.var("NW"), sp.mul(sp.var("NPAD"), 2)),
@@ -1338,7 +1650,11 @@ def build_html_css_engine(sp: TargetBuilder) -> None:
                                     0,
                                 ]),
                                 sp.if_(sp.lt(sp.var("GFX_TEXT_W"), sp.sub(sp.var("NW"), sp.mul(sp.var("NPAD"), 2))), [
-                                    sp.set_var("NDRAW_X", sp.add(sp.var("NX"), sp.div(sp.sub(sp.var("NW"), sp.var("GFX_TEXT_W")), 2))),
+                                    sp.if_else(sp.eq(sp.item_of("LAY_ALIGN", sp.var("NI")), "center"), [
+                                        sp.set_var("NDRAW_X", sp.add(sp.var("NX"), sp.div(sp.sub(sp.var("NW"), sp.var("GFX_TEXT_W")), 2))),
+                                    ], [
+                                        sp.set_var("NDRAW_X", sp.sub(sp.add(sp.var("NX"), sp.var("NW")), sp.add(sp.var("GFX_TEXT_W"), sp.var("NPAD")))),
+                                    ]),
                                 ]),
                             ]),
                             sp.set_var("DT_CLIP", 1),
