@@ -397,7 +397,7 @@ def connect_scratchattach_cloud(
 
         cloud = session.connect_cloud(pid)
         ensure_scratch_cloud_vars_registered(cloud, pid, verify_logs=True)
-        delay = 0.10 if var_delay is None else var_delay
+        delay = 0.20 if var_delay is None else var_delay
         print(f"[scratchattach] Connected to Official scratch.mit.edu cloud (project_id={pid}, batch-cooldown={delay}s)", flush=True)
         return ScratchAttachCloudAdapter(cloud, var_delay=delay, project_id=pid, is_official_scratch=True)
 
