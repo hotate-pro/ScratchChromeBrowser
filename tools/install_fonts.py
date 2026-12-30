@@ -12,15 +12,11 @@ import urllib.request
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FONTS_DIR = ROOT / "fonts"
 
-# Official Google Noto CJK / Noto Sans releases (SIL OFL 1.1)
+# Official Google Noto Sans JP static font (SIL OFL 1.1, ~4.5 MB — fast & reliable on Render)
 FONT_URLS = [
     (
-        "NotoSansCJK-Regular.ttc",
-        "https://github.com/notofonts/noto-cjk/raw/main/Sans/OTC/NotoSansCJK-Regular.ttc",
-    ),
-    (
-        "NotoSans-Regular.ttf",
-        "https://github.com/notofonts/latin-greek-cyrillic/raw/main/fonts/NotoSans/hinted/ttf/NotoSans-Regular.ttf",
+        "NotoSansJP-Regular.otf",
+        "https://raw.githubusercontent.com/notofonts/noto-cjk/main/Sans/SubsetOTF/JP/NotoSansJP-Regular.otf",
     ),
 ]
 

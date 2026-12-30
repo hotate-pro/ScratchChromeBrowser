@@ -1921,12 +1921,27 @@ def _get_sb3_glyph_renderer() -> _Sb3GlyphRenderer:
     return _SB3_GLYPH_RENDERER
 
 
+def _font_supports_japanese(font: ImageFont.FreeTypeFont) -> bool:
+    """Return True only if the font has real glyphs for Japanese Hiragana & Kanji (not `.notdef` tofu)."""
+    try:
+        notdef = bytes(font.getmask("\ufffe"))
+        m_a = bytes(font.getmask("あ"))
+        m_shin = bytes(font.getmask("新"))
+        if not m_a or not m_shin:
+            return False
+        if m_a == notdef or m_shin == notdef:
+            return False
+        return True
+    except Exception:
+        return False
+
+
 def _load_lite_font(size: int = 12) -> ImageFont.FreeTypeFont | None:
-    """Return a CJK-capable TrueType/OpenType font, or None to trigger `.sb3` glyph-atlas rendering."""
+    """Return a verified CJK-capable TrueType/OpenType font, or None to trigger `.sb3` glyph-atlas rendering."""
     candidates = [
-        str(ROOT / "fonts" / "NotoSansCJK-Regular.ttc"),
+        str(ROOT / "fonts" / "NotoSansJP-Regular.otf"),
         str(ROOT / "fonts" / "NotoSansJP-Regular.ttf"),
-        str(ROOT / "fonts" / "NotoSans-Regular.ttf"),
+        str(ROOT / "fonts" / "NotoSansCJK-Regular.ttc"),
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/truetype/takao-gothic/TakaoPGothic.ttf",
@@ -1938,15 +1953,19 @@ def _load_lite_font(size: int = 12) -> ImageFont.FreeTypeFont | None:
     for fp in candidates:
         if pathlib.Path(fp).exists():
             try:
-                return ImageFont.truetype(fp, size)
+                f = ImageFont.truetype(fp, size)
+                if _font_supports_japanese(f):
+                    return f
             except Exception:
                 pass
-    # Also try fontconfig on Linux if available
+    # Also try fontconfig on Linux if available, verifying it actually contains Japanese glyphs
     if shutil.which("fc-match"):
         try:
             out = subprocess.check_output(["fc-match", "-f", "%{file}", ":lang=ja"], timeout=2.0, text=True).strip()
             if out and pathlib.Path(out).exists():
-                return ImageFont.truetype(out, size)
+                f = ImageFont.truetype(out, size)
+                if _font_supports_japanese(f):
+                    return f
         except Exception:
             pass
     return None
