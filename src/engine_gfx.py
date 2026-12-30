@@ -526,7 +526,11 @@ def build_gfx_engine(sp: TargetBuilder) -> None:
             sp.set_var("GFX_TEXT_W", 0),
             sp.stop_this_script(),
         ]),
-        sp.set_var("MT_LH", sp.add(sp.arg("sz"), 4)),
+        sp.if_else(sp.lt(sp.arg("sz"), 8), [
+            sp.set_var("MT_LH", sp.add(sp.arg("sz"), 2)),
+        ], [
+            sp.set_var("MT_LH", sp.add(sp.arg("sz"), 4)),
+        ]),
         sp.set_var("MT_MAXW", sp.arg("maxw")),
         sp.if_(sp.lt(sp.var("MT_MAXW"), 16), [sp.set_var("MT_MAXW", 16)]),
         sp.set_var("MT_X", 0),
@@ -572,10 +576,18 @@ def build_gfx_engine(sp: TargetBuilder) -> None:
             sp.stop_this_script(),
         ]),
         sp.set_var("DT_SZ", sp.arg("sz")),
-        sp.if_(sp.lt(sp.var("DT_SZ"), 8), [sp.set_var("DT_SZ", 10)]),
-        sp.set_var("DT_LH", sp.add(sp.var("DT_SZ"), 4)),
+        sp.if_else(sp.lt(sp.var("DT_SZ"), 1), [
+            sp.set_var("DT_SZ", 10),
+        ], [
+            sp.if_(sp.lt(sp.var("DT_SZ"), 5), [sp.set_var("DT_SZ", 5)]),
+        ]),
+        sp.if_else(sp.lt(sp.var("DT_SZ"), 8), [
+            sp.set_var("DT_LH", sp.add(sp.var("DT_SZ"), 2)),
+        ], [
+            sp.set_var("DT_LH", sp.add(sp.var("DT_SZ"), 4)),
+        ]),
         sp.set_var("DT_MAXW", sp.arg("maxw")),
-        sp.if_(sp.lt(sp.var("DT_MAXW"), 12), [sp.set_var("DT_MAXW", 12)]),
+        sp.if_(sp.lt(sp.var("DT_MAXW"), 5), [sp.set_var("DT_MAXW", 5)]),
         sp.set_var("DT_X", sp.arg("x")),
         sp.set_var("DT_Y", sp.arg("y")),
         sp.set_var("DT_LINES", 1),

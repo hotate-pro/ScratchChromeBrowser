@@ -1243,6 +1243,59 @@ class TabSession:
         self.ws.close()
 
 
+_RUNTIME_FONTS_READY = False
+_RUNTIME_FONTS_LOCK = threading.Lock()
+
+
+def _ensure_runtime_fonts() -> None:
+    """Copy bundled `fonts/*.{otf,ttf,ttc}` into user font dirs on Linux/Render runtime."""
+    global _RUNTIME_FONTS_READY
+    if sys.platform == "win32" or _RUNTIME_FONTS_READY:
+        return
+    with _RUNTIME_FONTS_LOCK:
+        if _RUNTIME_FONTS_READY:
+            return
+        fonts_src = ROOT / "fonts"
+        if not fonts_src.exists():
+            _RUNTIME_FONTS_READY = True
+            return
+        home = pathlib.Path.home()
+        dest_dirs = [home / ".local" / "share" / "fonts", home / ".fonts"]
+        font_files = [
+            f for f in sorted(fonts_src.iterdir())
+            if f.is_file() and f.suffix.lower() in (".otf", ".ttf", ".ttc")
+        ]
+        copied = 0
+        for d in dest_dirs:
+            try:
+                d.mkdir(parents=True, exist_ok=True)
+            except Exception:
+                continue
+            for src in font_files:
+                dst = d / src.name
+                try:
+                    if not dst.exists() or dst.stat().st_size != src.stat().st_size:
+                        shutil.copy2(src, dst)
+                        copied += 1
+                except Exception:
+                    pass
+        fc_cache_dir = home / ".cache" / "fontconfig"
+        fc_empty = (not fc_cache_dir.exists()) or (not any(fc_cache_dir.iterdir()))
+        if (copied > 0 or fc_empty) and shutil.which("fc-cache"):
+            try:
+                subprocess.run(
+                    ["fc-cache", "-f"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=30,
+                    check=False,
+                )
+            except Exception:
+                pass
+        print(f"[fonts] Runtime-registered {len(font_files)} font(s) in ~/.local/share/fonts (copied={copied})", flush=True)
+        _RUNTIME_FONTS_READY = True
+
+
 class ChromiumPool:
     def __init__(self, http_port: int = 8765) -> None:
         self.http_port = http_port
@@ -1267,6 +1320,7 @@ class ChromiumPool:
         return VP_W / float(self.css_width)
 
     def start(self) -> None:
+        _ensure_runtime_fonts()
         is_headless_shell = "headless" in pathlib.Path(self.bin).name.lower()
         args = [self.bin]
         if not is_headless_shell:
@@ -1564,7 +1618,7 @@ class ChromiumPool:
           const htmlBg = getComputedStyle(document.documentElement).backgroundColor || "";
           const bgImg = getComputedStyle(document.body).backgroundImage || "";
           const boxes = [];
-          const texts = [];
+          const rawTexts = [];
           const patches = [];
           const skipPatch = new Set();
 
@@ -1573,91 +1627,237 @@ class ChromiumPool:
             return m && m.length >= 2 ? [m[0], m[m.length - 1]] : null;
           }};
           const isTransparent = (c) => !c || c === "transparent" || c === "rgba(0, 0, 0, 0)";
-          const clipRect = (r) => {{
-            const x1 = Math.max(0, Math.floor(r.left * S));
-            const y1 = Math.max(0, Math.floor(r.top * S));
-            const x2 = Math.min(vw, Math.ceil(r.right * S));
-            const y2 = Math.min(vh, Math.ceil(r.bottom * S));
-            return (x2 - x1 >= 2 && y2 - y1 >= 2) ? [x1, y1, x2 - x1, y2 - y1] : null;
+          const bwPx = (v) => {{
+            const f = parseFloat(v) || 0;
+            return f >= 0.5 ? Math.min(6, Math.max(1, Math.round(f * S))) : 0;
+          }};
+          const effectiveClipRect = (rect, startAnc) => {{
+            let l = rect.left, t = rect.top, r = rect.right, b = rect.bottom;
+            if (r - l < 1 || b - t < 1) return null;
+            let clipRight = vw / S;
+            let cur = startAnc;
+            while (cur && cur !== document.documentElement) {{
+              const acs = getComputedStyle(cur);
+              if (acs.display === "none" || acs.visibility === "hidden" || parseFloat(acs.opacity) < 0.05) return null;
+              if (acs.clip && acs.clip !== "auto") {{
+                const nums = acs.clip.match(/-?\\d+(\\.\\d+)?/g);
+                if (nums && nums.length >= 4 && (parseFloat(nums[1]) - parseFloat(nums[3]) <= 2 || parseFloat(nums[2]) - parseFloat(nums[0]) <= 2)) return null;
+              }}
+              if (acs.clipPath && acs.clipPath !== "none" && /inset\\(\\s*(50%|100%)|circle\\(\\s*0|polygon\\(\\s*0/.test(acs.clipPath)) return null;
+              const ovX = acs.overflowX, ovY = acs.overflowY;
+              if ((ovX && ovX !== "visible") || (ovY && ovY !== "visible")) {{
+                const cr = cur.getBoundingClientRect();
+                if (cr.width <= 3 || cr.height <= 3) return null;
+                if (ovX !== "visible") {{
+                  l = Math.max(l, cr.left);
+                  r = Math.min(r, cr.right);
+                  clipRight = Math.min(clipRight, cr.right);
+                }}
+                if (ovY !== "visible") {{
+                  t = Math.max(t, cr.top);
+                  b = Math.min(b, cr.bottom);
+                }}
+                if (r - l < 2 || b - t < 2) return null;
+              }}
+              cur = cur.parentElement;
+            }}
+            const x1 = Math.max(0, Math.floor(l * S));
+            const y1 = Math.max(0, Math.floor(t * S));
+            const x2 = Math.min(vw, Math.ceil(r * S));
+            const y2 = Math.min(vh, Math.ceil(b * S));
+            const cMaxX = Math.min(vw, Math.ceil(clipRight * S));
+            return (x2 - x1 >= 2 && y2 - y1 >= 2) ? [x1, y1, x2 - x1, y2 - y1, cMaxX] : null;
+          }};
+          const isSkipped = (el) => {{
+            let cur = el;
+            while (cur) {{
+              if (skipPatch.has(cur)) return true;
+              cur = cur.parentElement;
+            }}
+            return false;
+          }};
+          const hasVisibleText = (rootEl) => {{
+            if (!(rootEl.textContent || "").trim()) return false;
+            const tw = document.createTreeWalker(rootEl, NodeFilter.SHOW_TEXT);
+            let tn;
+            while ((tn = tw.nextNode())) {{
+              if (!(tn.nodeValue || "").trim()) continue;
+              const tpe = tn.parentElement;
+              if (!tpe) continue;
+              const pcs = getComputedStyle(tpe);
+              if ((parseFloat(pcs.fontSize) || 0) < 4 || isTransparent(pcs.color)) continue;
+              const rng = document.createRange();
+              rng.selectNodeContents(tn);
+              if (effectiveClipRect(rng.getBoundingClientRect(), tpe)) return true;
+            }}
+            return false;
           }};
 
           const bodyGrad = bgImg.includes("linear-gradient") ? parseStops(bgImg) : null;
           const allEls = document.querySelectorAll("body *");
           for (const el of allEls) {{
+            if (isSkipped(el)) continue;
             const tag = (el.tagName || "").toLowerCase();
             if (["script","style","meta","link","title","head","option"].includes(tag)) continue;
             const cs = getComputedStyle(el);
             if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity) < 0.05) continue;
             const rect = el.getBoundingClientRect();
-            const cr = clipRect(rect);
+            const cr = effectiveClipRect(rect, el.parentElement);
             if (!cr) continue;
             const [x, y, w, h] = cr;
             // Skip children of rasterized inline SVG
             if (tag !== "svg" && el.closest("svg")) continue;
-            // Raster patch targets: img, svg, canvas, conic/radial gradient icons
             const elBgImg = cs.backgroundImage || "";
-            if (tag === "img" || tag === "svg" || tag === "canvas" || elBgImg.includes("conic-gradient") || elBgImg.includes("radial-gradient")) {{
-              if (patches.length < 48 && w >= 6 && h >= 6) {{
+            // Direct raster targets: img, svg, canvas, video
+            if (tag === "img" || tag === "svg" || tag === "canvas" || tag === "video") {{
+              if (patches.length < 72 && w >= 4 && h >= 4) {{
                 patches.push({{x, y, w, h, tag}});
                 skipPatch.add(el);
               }}
               continue;
             }}
+            // Radial/conic gradient icons
+            if ((elBgImg.includes("conic-gradient") || elBgImg.includes("radial-gradient")) && w <= 160 && h <= 160) {{
+              if (patches.length < 72 && w >= 5 && h >= 4) {{
+                patches.push({{x, y, w, h, tag: "grad"}});
+                skipPatch.add(el);
+              }}
+              continue;
+            }}
+            // CSS background-image: url(...) graphics (logos, service icons, NEW badges)
+            if (elBgImg.includes("url(") && !(w > vw * 0.85 && h > vh * 0.7)) {{
+              if (!hasVisibleText(el)) {{
+                if (patches.length < 72 && w >= 5 && h >= 4) {{
+                  patches.push({{x, y, w, h, tag: "bgimg"}});
+                  skipPatch.add(el);
+                }}
+                continue;
+              }} else if (cs.backgroundRepeat === "no-repeat" && h <= 20 && (parseFloat(cs.paddingLeft) || 0) * S >= 4) {{
+                const iw = Math.min(w, Math.max(5, Math.round((parseFloat(cs.paddingLeft) || 12) * S)));
+                if (patches.length < 72 && iw >= 5 && h >= 4) {{
+                  patches.push({{x, y, w: iw, h, tag: "bgicon"}});
+                }}
+              }}
+            }}
             const rad = Math.min(18, Math.round((parseFloat(cs.borderTopLeftRadius) || 0) * S));
             const hasGrad = elBgImg.includes("linear-gradient") ? parseStops(elBgImg) : null;
             const bg = cs.backgroundColor;
-            const bt = Math.round((parseFloat(cs.borderTopWidth) || 0) * S);
-            const bl = Math.round((parseFloat(cs.borderLeftWidth) || 0) * S);
-            const br = Math.round((parseFloat(cs.borderRightWidth) || 0) * S);
-            const bb = Math.round((parseFloat(cs.borderBottomWidth) || 0) * S);
+            const bt = bwPx(cs.borderTopWidth);
+            const bl = bwPx(cs.borderLeftWidth);
+            const br = bwPx(cs.borderRightWidth);
+            const bb = bwPx(cs.borderBottomWidth);
             if (hasGrad) {{
               boxes.push({{k:"grad", x, y, w, h, r:rad, c1:hasGrad[0], c2:hasGrad[1]}});
             }} else if (!isTransparent(bg)) {{
               boxes.push({{k:"fill", x, y, w, h, r:rad, c:bg}});
             }}
-            if (bt >= 1 && bl >= 1 && br >= 1 && bb >= 1 && !isTransparent(cs.borderTopColor)) {{
+            if (bt && bl && br && bb && !isTransparent(cs.borderTopColor)) {{
               boxes.push({{k:"bdr", x, y, w, h, lw:Math.min(4, Math.max(1, bt)), c:cs.borderTopColor}});
-            }} else if (bb >= 1 && !isTransparent(cs.borderBottomColor)) {{
-              boxes.push({{k:"bdr", x, y:Math.min(vh-1, y+h-1), w, h:1, lw:Math.min(4, Math.max(1, bb)), c:cs.borderBottomColor}});
-            }} else if (bt >= 1 && !isTransparent(cs.borderTopColor)) {{
-              boxes.push({{k:"bdr", x, y, w, h:1, lw:Math.min(4, Math.max(1, bt)), c:cs.borderTopColor}});
+            }} else {{
+              if (bt && !isTransparent(cs.borderTopColor)) {{
+                boxes.push({{k:"bdr", x, y, w, h:1, lw:Math.min(4, Math.max(1, bt)), c:cs.borderTopColor}});
+              }}
+              if (bb && !isTransparent(cs.borderBottomColor)) {{
+                boxes.push({{k:"bdr", x, y:Math.min(vh-1, y+h-1), w, h:1, lw:Math.min(4, Math.max(1, bb)), c:cs.borderBottomColor}});
+              }}
+              if (bl && !isTransparent(cs.borderLeftColor)) {{
+                boxes.push({{k:"bdr", x, y, w:1, h, lw:Math.min(4, Math.max(1, bl)), c:cs.borderLeftColor}});
+              }}
+              if (br && !isTransparent(cs.borderRightColor)) {{
+                boxes.push({{k:"bdr", x:Math.min(vw-1, x+w-1), y, w:1, h, lw:Math.min(4, Math.max(1, br)), c:cs.borderRightColor}});
+              }}
             }}
             if (tag === "input" && w >= 20 && h >= 10) {{
               const val = el.value || el.placeholder || "";
               if (val) {{
-                texts.push({{x:x+3, y:y+Math.max(1, Math.round((h-10)/2)), w:Math.max(10,w-6), sz:10, rows:1, c:el.value ? cs.color : "#777777", t:val.slice(0,48)}});
+                rawTexts.push({{x:x+3, y:y+Math.max(1, Math.round((h-8)/2)), w:Math.max(10,w-6), h:Math.min(h, 12), cMaxX:x+w-2, sz:7, rows:1, c:el.value ? cs.color : "#777777", t:val.slice(0,48)}});
               }}
             }}
           }}
 
-          // Walk visible text nodes for exact Blink coordinates
+          // Walk visible text nodes for exact Blink coordinates (clipped to overflow/sr-only ancestors)
           const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
           let node;
           while ((node = walker.nextNode())) {{
             const raw = (node.nodeValue || "").replace(/\\s+/g, " ").trim();
             if (!raw) continue;
             const pe = node.parentElement;
-            if (!pe) continue;
+            if (!pe || isSkipped(pe)) continue;
             const pt = (pe.tagName || "").toLowerCase();
             if (["script","style","title","option"].includes(pt) || pe.closest("svg")) continue;
             const cs = getComputedStyle(pe);
             if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity) < 0.05) continue;
+            const cssFs = parseFloat(cs.fontSize) || 14;
+            if (cssFs < 4 || isTransparent(cs.color)) continue;
             const range = document.createRange();
             range.selectNodeContents(node);
             const rr = range.getBoundingClientRect();
-            const cr = clipRect(rr);
+            if (rr.width < 1 || rr.height < 1) continue;
+            const isVert = (cs.writingMode || "").startsWith("vertical");
+            if (!isVert && raw.length >= 2 && rr.width < cssFs * 1.35 && rr.height > cssFs * 2.1) continue;
+            const cr = effectiveClipRect(rr, pe);
             if (!cr) continue;
-            const [x, y, w, h] = cr;
-            const sz = Math.max(8, Math.min(18, Math.round((parseFloat(cs.fontSize) || 16) * S * 1.15)));
-            const rows = Math.max(1, Math.min(4, Math.round(h / Math.max(8, sz * 1.15))));
-            texts.push({{x, y, w:Math.max(w+6, 12), h:Math.max(h+4, 12), sz, rows, c:cs.color || "#202124", t:raw.slice(0, 64)}});
-            if (texts.length >= 90) break;
+            const [x, y, w, h, cMaxX] = cr;
+            const physFs = cssFs * S;
+            const sz = Math.max(5, Math.min(18, Math.round(physFs * 1.02)));
+            const lhCss = parseFloat(cs.lineHeight) || (cssFs * 1.35);
+            const rows = Math.max(1, Math.min(4, Math.round(rr.height / Math.max(cssFs * 1.15, lhCss * 0.82))));
+            rawTexts.push({{x, y, w, h, cMaxX, sz, rows, c:cs.color || "#202124", t:raw.slice(0, 72)}});
+            if (rawTexts.length >= 140) break;
           }}
+
+          // Neighbor-aware width & font-size auto-fit post-pass matching Scratch gfx_char_w
+          const estScratchW = (str, sz) => {{
+            let acc = 0;
+            for (let i = 0; i < str.length; i++) {{
+              const ch = str[i];
+              const code = str.charCodeAt(i);
+              if (code >= 32 && code <= 126) {{
+                if ("il.,:;|!'`/".includes(ch)) acc += 0.36 * sz;
+                else if ("mwMW@".includes(ch)) acc += 0.78 * sz;
+                else acc += 0.58 * sz;
+              }} else {{
+                acc += 0.98 * sz;
+              }}
+            }}
+            return acc;
+          }};
+          for (const a of rawTexts) {{
+            const aMidY = a.y + a.h / 2;
+            const bandTol = Math.max(a.h, a.sz) * 0.8;
+            let nextX = vw;
+            for (const other of rawTexts) {{
+              if (other === a) continue;
+              const oMidY = other.y + other.h / 2;
+              if (Math.abs(oMidY - aMidY) < bandTol && other.x >= a.x + Math.max(4, a.w - 3)) {{
+                if (other.x < nextX) nextX = other.x;
+              }}
+            }}
+            for (const p of patches) {{
+              const pMidY = p.y + p.h / 2;
+              if (Math.abs(pMidY - aMidY) < bandTol && p.x >= a.x + Math.max(4, a.w - 3)) {{
+                if (p.x < nextX) nextX = p.x;
+              }}
+            }}
+            const rightLim = Math.min(vw, Math.max(a.x + a.w, Math.min(a.cMaxX + 6, nextX - 1)));
+            const availW = Math.max(6, rightLim - a.x);
+            if (a.rows === 1) {{
+              let ew = estScratchW(a.t, a.sz);
+              if (ew > availW && a.sz > 5) {{
+                while (a.sz > 5 && estScratchW(a.t, a.sz) > availW) a.sz -= 1;
+                ew = estScratchW(a.t, a.sz);
+              }}
+              a.w = Math.max(6, Math.min(availW, Math.max(a.w + 2, Math.ceil(ew) + 2)));
+            }} else {{
+              a.w = Math.max(12, Math.min(availW, a.w + 4));
+            }}
+          }}
+
           return JSON.stringify({{
             bg: !isTransparent(bodyBg) ? bodyBg : (!isTransparent(htmlBg) ? htmlBg : "#ffffff"),
             bgGrad: bodyGrad,
-            boxes: boxes.slice(0, 90),
-            texts,
+            boxes: boxes.slice(0, 150),
+            texts: rawTexts,
             patches,
           }});
         }})()"""
@@ -1667,7 +1867,7 @@ class ChromiumPool:
     def build_burst_payload(
         self,
         mode: str = "dl",
-        max_digits: int = 28000,
+        max_digits: int = 38000,
         raster_step: int = 2,
     ) -> tuple[int, str, dict[str, Any]]:
         """
@@ -1772,10 +1972,10 @@ class ChromiumPool:
                 lw = max(1, min(9, int(b.get("lw", 1))))
                 ops.append(f"3{x:03d}{y:03d}{w:03d}{bh:03d}{lw:01d}{c1:03d}")
 
-        # 3. Cropped raster patches (SVG, Canvas2D, WebGL, IMG, conic-gradient)
+        # 3. Cropped raster patches (SVG, Canvas2D, WebGL, IMG, bgimg logo/icons, conic-gradient)
         patch_ops: list[str] = []
         used_patch_digits = 0
-        patch_budget = max(1200, min(24000, max_digits - len(meta_d) - 4200))
+        patch_budget = max(2400, min(26000, max_digits - len(meta_d) - 7000))
 
         def _encode_patch_rect(px: int, py: int, pw: int, ph: int, steps: tuple[int, ...] = (3, 4, 5), max_colors: int = 12) -> str | None:
             px = max(0, min(VP_W - 1, px))
@@ -1805,7 +2005,7 @@ class ChromiumPool:
                             run += 1
                         px_run = run * step
                         if rx + run >= sw:
-                            px_run = min(99, max(step, pw - rx * step))
+                            px_run = min(99, max(1, pw - rx * step))
                         runs.append(f"{px_run:02d}{ci:03d}")
                         rx += run
                 if len(runs) <= 9999:
@@ -1817,7 +2017,15 @@ class ChromiumPool:
 
         for p in dl.get("patches", []):
             px, py, pw, ph = clamp3(p["x"], VP_W - 1), clamp3(p["y"], h - 1), clamp3(p["w"], VP_W), clamp3(p["h"], h)
-            encoded_patch = _encode_patch_rect(px, py, pw, ph, steps=(3, 4, 5), max_colors=12)
+            area = pw * ph
+            ptag = p.get("tag", "")
+            if area <= 2800 or (ptag in ("bgimg", "bgicon", "svg") and area <= 4200):
+                p_steps, p_colors = (1, 2, 3), 20
+            elif area <= 8500:
+                p_steps, p_colors = (2, 3, 4), 20
+            else:
+                p_steps, p_colors = (3, 4, 5), 24
+            encoded_patch = _encode_patch_rect(px, py, pw, ph, steps=p_steps, max_colors=p_colors)
             if encoded_patch and used_patch_digits + len(encoded_patch) <= patch_budget:
                 patch_ops.append(encoded_patch)
                 used_patch_digits += len(encoded_patch)
@@ -1828,13 +2036,31 @@ class ChromiumPool:
         # Any text run containing a UTF-8 char outside `self.char_idx` (e.g. emoji, rare CJK, unsupported scripts)
         # is rasterized as a cropped RLE patch (`op 5`) instead of emitting `?`.
         text_fallback_patches = 0
+        has_tilde_fw = "～" in self.char_idx and "〜" not in self.char_idx
         for t in dl.get("texts", []):
-            txt = str(t.get("t", "")).strip()
+            txt = str(t.get("t", ""))
+            txt = re.sub(r"[\u200b-\u200f\ufeff]", "", txt)
+            txt = (
+                txt.replace("\u00a0", " ")
+                .replace("\u3000", " ")
+                .replace("“", '"')
+                .replace("”", '"')
+                .replace("〝", '"')
+                .replace("〞", '"')
+                .replace("‘", "'")
+                .replace("’", "'")
+                .replace("—", "ー")
+                .replace("–", "ー")
+                .replace("―", "ー")
+            )
+            if has_tilde_fw:
+                txt = txt.replace("〜", "～")
+            txt = txt.strip()
             if not txt:
                 continue
             x, y = clamp3(t["x"], VP_W), clamp3(t["y"], h)
-            w = clamp3(max(12, t.get("w", 120)), VP_W)
-            sz = max(8, min(20, int(t.get("sz", 10))))
+            w = clamp3(max(5, t.get("w", 120)), VP_W)
+            sz = max(5, min(20, int(t.get("sz", 10))))
             rows = max(1, min(6, int(t.get("rows", 1))))
             th = clamp3(max(12, t.get("h", int(sz * rows * 1.25) + 4)), h)
             has_missing_utf8 = any((ch != "\n" and self.char_idx.get(ch, 0) == 0) for ch in txt)
