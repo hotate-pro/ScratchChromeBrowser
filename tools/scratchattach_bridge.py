@@ -2148,7 +2148,8 @@ def main() -> int:
             tw_ok = bool(status_state["turbowarp_connected"])
             tw_err = str(status_state["turbowarp_error"])
         try:
-            cbin = find_chromium_binary()
+            from chromium_server import find_chromium_binary as _find_cb
+            cbin = _find_cb()
         except Exception:
             cbin = ""
         return {

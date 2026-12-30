@@ -121,14 +121,9 @@ def find_chromium_binary() -> str:
     # Check project-local .browsers (Render PaaS) and Playwright cache if present
     for base in (ROOT / ".browsers", pathlib.Path.home() / ".cache" / "ms-playwright", pathlib.Path("/ms-playwright")):
         if base.exists():
-            for pat in (
-                "chromium_headless_shell-*/chrome-linux/headless_shell",
-                "chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell",
-                "chromium-*/chrome-linux/chrome",
-                "chromium-*/chrome-linux64/chrome",
-            ):
-                for cand in sorted(base.glob(pat)):
-                    if cand.exists():
+            for fname in ("chrome-headless-shell", "headless_shell", "chrome"):
+                for cand in sorted(base.rglob(fname)):
+                    if cand.is_file() and os.access(cand, os.X_OK):
                         return str(cand)
     raise FileNotFoundError("Google Chrome, Chromium, or Microsoft Edge not found on this machine.")
 
