@@ -817,6 +817,28 @@ def _url_to_builtin_route(url: str, http_port: int) -> str | None:
 # Headless Chromium CDP Tab Pool
 # ---------------------------------------------------------------------------
 
+BLOCKED_RESOURCE_PATTERNS = [
+    "*doubleclick.net*",
+    "*googlesyndication.com*",
+    "*google-analytics.com*",
+    "*googletagmanager.com*",
+    "*adservice.google*",
+    "*yjtag.jp*",
+    "*yads.c.yimg.jp*",
+    "*yads.yahoo.co.jp*",
+    "*criteo.*",
+    "*outbrain.*",
+    "*taboola.*",
+    "*.mp4*",
+    "*.webm*",
+    "*.m3u8*",
+]
+
+
+def _is_low_memory() -> bool:
+    return os.environ.get("LOW_MEMORY", "1" if sys.platform != "win32" else "0").strip().lower() in ("1", "true", "yes")
+
+
 class TabSession:
     def __init__(self, target_id: str, ws_url: str, pool: "ChromiumPool") -> None:
         self.target_id = target_id
@@ -835,6 +857,11 @@ class TabSession:
         self.ws.on_event = self._on_event
         self.ws.send("Page.enable")
         self.ws.send("Runtime.enable")
+        try:
+            self.ws.send("Network.enable")
+            self.ws.send("Network.setBlockedURLs", {"urls": BLOCKED_RESOURCE_PATTERNS})
+        except Exception:
+            pass
         # Hide native Chromium scrollbars & keep target="_blank"/window.open in same tab
         try:
             self.ws.send("Page.addScriptToEvaluateOnNewDocument", {"source": HIDE_SCROLLBAR_JS})
@@ -906,8 +933,9 @@ class TabSession:
         if settle > 0:
             time.sleep(settle)
         # Extra SPA hydration poll: if rendered body text is still nearly empty,
-        # wait up to 1.8s (every 0.2s) for React/Vue/Next.js client rendering.
-        spa_deadline = time.monotonic() + 1.8
+        # wait up to 0.8s (low-mem/Render) or 1.8s (every 0.2s) for React/Vue/Next.js client rendering.
+        spa_wait = 0.8 if _is_low_memory() else 1.8
+        spa_deadline = time.monotonic() + spa_wait
         while time.monotonic() < spa_deadline:
             try:
                 r = self.ws.send(
@@ -928,18 +956,24 @@ class TabSession:
         self._loading = True
         b64 = base64.b64encode(html_text.encode("utf-8")).decode("ascii")
         self.ws.send("Page.navigate", {"url": f"data:text/html;charset=utf-8;base64,{b64}"})
-        self.wait_for_load(timeout=4.0, settle=0.2)
+        self.wait_for_load(timeout=4.0, settle=0.15 if _is_low_memory() else 0.2)
         self.refresh_meta()
         if display_url:
             self.url = display_url
 
-    def navigate(self, url: str, wait_sec: float = 5.0) -> None:
+    def navigate(self, url: str, wait_sec: float | None = None) -> None:
+        low_mem = _is_low_memory()
+        if wait_sec is None:
+            wait_sec = 2.8 if low_mem else 5.0
+        elif low_mem:
+            wait_sec = min(wait_sec, 2.8)
+        settle = 0.15 if low_mem else 0.25
         self.prompt_state = ""
         self._load_event.clear()
         self._loading = True
         self._nav_started_at = time.monotonic()
         self.ws.send("Page.navigate", {"url": url})
-        self.wait_for_load(timeout=max(1.5, wait_sec), settle=0.25)
+        self.wait_for_load(timeout=max(1.5, wait_sec), settle=settle)
         self.refresh_meta()
 
     def refresh_meta(self) -> None:
@@ -1243,7 +1277,7 @@ class ChromiumPool:
         ])
         if sys.platform != "win32":
             args.extend(["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu-sandbox"])
-        low_mem = os.environ.get("LOW_MEMORY", "1" if sys.platform != "win32" else "0").strip().lower() in ("1", "true", "yes")
+        low_mem = _is_low_memory()
         if low_mem:
             args.extend([
                 "--renderer-process-limit=1",
@@ -1269,6 +1303,11 @@ class ChromiumPool:
         t = TabSession(page_target["id"], page_target["webSocketDebuggerUrl"], self)
         self.tabs.append(t)
         self.active_idx = 0
+        if self.http_port == 0:
+            try:
+                t.set_html(build_newtab_html(""), display_url="chrome://newtab")
+            except Exception as exc:
+                print(f"[Chromium] Initial newtab load skipped: {exc}")
         print(f"[Chromium] Started {pathlib.Path(self.bin).name} (CDP port {self.cdp_port})")
 
     def active_tab(self) -> TabSession:
@@ -2738,7 +2777,15 @@ class HTTPCloudManager:
     def __init__(self, pool: ChromiumPool | LiteBrowserPool) -> None:
         self.pool = pool
         self._lock = threading.Lock()
+        self._cache_lock = threading.Lock()
+        self._cached_tuple: tuple[str, str, str, str] | None = None
         self._sessions: dict[str, dict[str, Any]] = {}
+
+    def _get_frame_tuple(self, refresh: bool = False) -> tuple[str, str, str, str]:
+        with self._cache_lock:
+            if refresh or self._cached_tuple is None:
+                self._cached_tuple = self.pool.capture_frame_and_hash()
+            return self._cached_tuple
 
     def _get_session(self, sid: str) -> dict[str, Any]:
         sid = (sid or "default")[:64]
@@ -2760,8 +2807,8 @@ class HTTPCloudManager:
                     self._sessions.pop(k, None)
             return s
 
-    def _vars_payload(self, sess: dict[str, Any], force: bool = True) -> dict[str, Any]:
-        digest, pal_d, meta_d, frame_d = self.pool.capture_frame_and_hash()
+    def _vars_payload(self, sess: dict[str, Any], force: bool = True, refresh_cache: bool = False) -> dict[str, Any]:
+        digest, pal_d, meta_d, frame_d = self._get_frame_tuple(refresh=refresh_cache)
         if not force and digest == sess["last_hash"] and sess["seq"] > 0:
             return {"ok": True, "changed": False, "seq": sess["seq"]}
         sess["last_hash"] = digest
@@ -2790,7 +2837,8 @@ class HTTPCloudManager:
             else:
                 updates = []
         ack_val: int | None = None
-        executed = False
+        executed_non_hello = False
+        saw_hello = False
         for item in updates:
             name = str(item.get("name", ""))
             val = str(item.get("value", ""))
@@ -2802,10 +2850,17 @@ class HTTPCloudManager:
                     ack_val = seq_int
                 if cmd:
                     print(f"[HTTP-CLOUD] CMD: {cmd[:80]}")
-                    self.pool.execute_command(cmd)
-                    executed = True
-        if executed:
-            res = self._vars_payload(sess, force=True)
+                    if cmd == "HELLO":
+                        saw_hello = True
+                        if self._cached_tuple is None:
+                            self.pool.execute_command(cmd)
+                    else:
+                        self.pool.execute_command(cmd)
+                        executed_non_hello = True
+        if executed_non_hello:
+            res = self._vars_payload(sess, force=True, refresh_cache=True)
+        elif saw_hello:
+            res = self._vars_payload(sess, force=True, refresh_cache=False)
         else:
             res = {"ok": True, "changed": False, "seq": sess["seq"], "vars": {}}
         if ack_val is not None:
@@ -2815,7 +2870,7 @@ class HTTPCloudManager:
     def handle_poll(self, sid: str, client_seq: int = 0) -> dict[str, Any]:
         sess = self._get_session(sid)
         force = (client_seq <= 0 or sess["seq"] <= 0)
-        return self._vars_payload(sess, force=force)
+        return self._vars_payload(sess, force=force, refresh_cache=False)
 
 
 # ---------------------------------------------------------------------------
@@ -3101,7 +3156,7 @@ def build_play_html(http_port: int = 0, ws_port: int = 0, engine_label: str = "A
         if (this.enabled) return;
         this.enabled = true;
         this.poll();
-        this.pollTimer = setInterval(() => this.poll(), 900);
+        this.pollTimer = setInterval(() => this.poll(), 1800);
       }}
       requestCloseConnection() {{
         this.enabled = false;
@@ -3274,8 +3329,8 @@ def _read_scaffolding_js() -> tuple[int, str, bytes] | None:
 
 
 def dispatch_http(
-    pool: ChromiumPool | LiteBrowserPool,
-    cloud_mgr: HTTPCloudManager,
+    pool: ChromiumPool | LiteBrowserPool | None,
+    cloud_mgr: HTTPCloudManager | None,
     method: str,
     path: str,
     query: str,
@@ -3300,8 +3355,17 @@ def dispatch_http(
     qs = urllib.parse.parse_qs(query)
     if method == "GET":
         if path in ("/", "/play"):
-            eng = "Real Chromium (Blink + V8)" if isinstance(pool, ChromiumPool) else "Pure-Python Lite"
-            return 200, "text/html; charset=utf-8", build_play_html(pool.http_port, ws_port, eng).encode("utf-8"), extra_headers
+            if pool is None:
+                try:
+                    find_chromium_binary()
+                    eng = "Real Chromium (Blink + V8)"
+                except Exception:
+                    eng = "Pure-Python Lite"
+                hport = 0
+            else:
+                eng = "Real Chromium (Blink + V8)" if isinstance(pool, ChromiumPool) else "Pure-Python Lite"
+                hport = pool.http_port
+            return 200, "text/html; charset=utf-8", build_play_html(hport, ws_port, eng).encode("utf-8"), extra_headers
         if path == "/health":
             return jresp(200, {"ok": True, "service": "ScratchChrome", "play_url": "/play"})
         if path == "/mhtml_converter.html":
@@ -3314,7 +3378,8 @@ def dispatch_http(
                 return cached[0], cached[1], cached[2], extra_headers
             return 302, "text/plain", b"", extra_headers + [("Location", SCAFFOLDING_CDN)]
         if path == "/newtab":
-            return 200, "text/html; charset=utf-8", build_newtab_html(pool.http_port).encode("utf-8"), extra_headers
+            hport = pool.http_port if pool is not None else 0
+            return 200, "text/html; charset=utf-8", build_newtab_html(hport).encode("utf-8"), extra_headers
         if path == "/test-suite":
             return 200, "text/html; charset=utf-8", get_test_suite_html().encode("utf-8"), extra_headers
         if path == "/corp-demo":
@@ -3325,11 +3390,13 @@ def dispatch_http(
             if b_html is not None:
                 return 200, "text/html; charset=utf-8", b_html.encode("utf-8"), extra_headers
             return 404, "text/plain", b"Not Found", extra_headers
-        if path == "/custom-page":
-            return 200, "text/html; charset=utf-8", pool.custom_html.encode("utf-8"), extra_headers
         if path == "/dist/ScratchChrome.sb3":
             sb3 = ROOT / "dist" / "ScratchChrome.sb3"
             return 200, "application/octet-stream", sb3.read_bytes(), extra_headers
+        if pool is None or cloud_mgr is None:
+            return jresp(503, {"ok": False, "error": "Browser pool not initialized"})
+        if path == "/custom-page":
+            return 200, "text/html; charset=utf-8", pool.custom_html.encode("utf-8"), extra_headers
         if path == "/api/status":
             eng = "Real Chromium (Blink + V8) CDP" if isinstance(pool, ChromiumPool) else "Pure-Python Lite Mode"
             return jresp(200, {
@@ -3371,6 +3438,8 @@ def dispatch_http(
         return 404, "text/plain", b"Not Found", extra_headers
 
     if method == "POST":
+        if pool is None or cloud_mgr is None:
+            return jresp(503, {"ok": False, "error": "Browser pool not initialized"})
         if path == "/api/cloud/tx":
             try:
                 payload = json.loads(body.decode("utf-8", errors="replace") or "{}")

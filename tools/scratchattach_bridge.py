@@ -1644,7 +1644,26 @@ class CompactHTMLFetcher:
             return 0, f"ERROR: {exc}"[:max_chars]
 
 
-def start_healthcheck_server(port: int, info_getter: Callable[[], dict[str, Any]]) -> socketserver.ThreadingTCPServer:
+_STATIC_GET_PATHS = frozenset({
+    "/",
+    "/play",
+    "/health",
+    "/scaffolding-min.js",
+    "/dist/ScratchChrome.sb3",
+    "/mhtml_converter.html",
+    "/favicon.ico",
+    "/newtab",
+    "/corp-demo",
+    "/test-suite",
+})
+
+
+def start_healthcheck_server(
+    port: int,
+    info_getter: Callable[[], dict[str, Any]],
+    pool_getter: Callable[[], Any] | None = None,
+    on_play_activity: Callable[[], None] | None = None,
+) -> socketserver.ThreadingTCPServer:
     """
     HTTP server on 0.0.0.0:$PORT so opening the server URL directly opens `/play`,
     `/health` returns 200 OK JSON for PaaS (belmo.io / Render), and `/api/cloud/*`
@@ -1654,39 +1673,60 @@ def start_healthcheck_server(port: int, info_getter: Callable[[], dict[str, Any]
     init_lock = threading.Lock()
 
     def _ensure_web_pool():
-        if state["pool"] is None:
-            with init_lock:
-                if state["pool"] is None:
-                    p = None
-                    try:
-                        from chromium_server import ChromiumPool as _CPool
-                        cp = _CPool(http_port=0)
-                        cp.start()
-                        p = cp
-                        print(f"[web] Started Real ChromiumPool ({cp.bin}) for /play!", flush=True)
-                    except Exception as exc:
-                        print(f"[web] Real ChromiumPool unavailable ({exc}); falling back to LiteBrowserPool", flush=True)
-                        p = LiteBrowserPool(http_port=0)
+        with init_lock:
+            if pool_getter is not None:
+                p = pool_getter()
+                if p is not state["pool"]:
                     state["pool"] = p
                     state["mgr"] = HTTPCloudManager(p)
-        return state["pool"], state["mgr"]
+                return state["pool"], state["mgr"]
+            if state["pool"] is None:
+                p = None
+                try:
+                    from chromium_server import ChromiumPool as _CPool
+                    cp = _CPool(http_port=0)
+                    cp.start()
+                    p = cp
+                    print(f"[web] Started Real ChromiumPool ({cp.bin}) for /play!", flush=True)
+                except Exception as exc:
+                    print(f"[web] Real ChromiumPool unavailable ({exc}); falling back to LiteBrowserPool", flush=True)
+                    p = LiteBrowserPool(http_port=0)
+                state["pool"] = p
+                state["mgr"] = HTTPCloudManager(p)
+            return state["pool"], state["mgr"]
 
     class PlayAndHealthHandler(http.server.BaseHTTPRequestHandler):
         def _send(self, code: int, ctype: str, data: bytes, hdrs: list[tuple[str, str]] | None = None) -> None:
-            self.send_response(code)
-            self.send_header("Content-Type", ctype)
-            for k, v in (hdrs or []):
-                self.send_header(k, v)
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            if data:
-                self.wfile.write(data)
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                for k, v in (hdrs or []):
+                    self.send_header(k, v)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                if data:
+                    self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
         def _dispatch(self, method: str) -> None:
             parsed = urllib.parse.urlparse(self.path)
             if parsed.path == "/health" and method == "GET":
                 self._send(200, "application/json; charset=utf-8", json.dumps(info_getter(), ensure_ascii=False).encode("utf-8"))
                 return
+            is_static = (
+                method == "OPTIONS"
+                or (
+                    method == "GET"
+                    and (parsed.path in _STATIC_GET_PATHS or parsed.path.startswith("/builtin/"))
+                )
+            )
+            if is_static:
+                code, ctype, data, hdrs = dispatch_http(None, None, method, parsed.path, parsed.query, b"", ws_port=0, ws_server=None)
+                self._send(code, ctype, data, hdrs)
+                return
+            if on_play_activity is not None and parsed.path in ("/api/cloud/tx", "/api/cloud/poll"):
+                on_play_activity()
             pool, mgr = _ensure_web_pool()
             length = int(self.headers.get("Content-Length") or "0")
             body = self.rfile.read(length) if length > 0 else b""
@@ -1788,10 +1828,14 @@ class ScratchAttachBridge:
         max_dom_chars: int = 12000,
         v8_idle_seconds: float = 120.0,
         reconnect_fn: Callable[[], Any] | None = None,
+        shared_pool_getter: Callable[[], Any] | None = None,
+        shared_pool_reaper: Callable[[float], bool] | None = None,
     ) -> None:
         self.pool = pool
         self.transport = transport
         self.reconnect_fn = reconnect_fn
+        self._shared_pool_getter = shared_pool_getter
+        self._shared_pool_reaper = shared_pool_reaper
         self.render_mode = render_mode
         self.raster_step = raster_step
         self.ack_timeout = ack_timeout
@@ -1850,6 +1894,13 @@ class ScratchAttachBridge:
     def _ensure_v8_pool(self) -> ChromiumPool | None:
         with self._pool_lock:
             self._v8_last_used = time.monotonic()
+            if self._shared_pool_getter is not None:
+                p = self._shared_pool_getter()
+                if isinstance(p, ChromiumPool):
+                    self.pool = p
+                    return p
+                self.pool = None
+                return None
             if self.pool is not None:
                 return self.pool
             try:
@@ -1864,7 +1915,14 @@ class ScratchAttachBridge:
 
     def _stop_v8_pool(self) -> None:
         with self._pool_lock:
-            if self.pool is not None and self.render_mode == "auto":
+            if self.render_mode != "auto":
+                return
+            if self._shared_pool_reaper is not None:
+                if self._shared_pool_reaper(self.v8_idle_seconds):
+                    self.pool = None
+                    self._active_v8 = False
+                return
+            if self.pool is not None:
                 print("[Auto-Hybrid] Reclaiming RAM: shutting down idle Chromium (V8)...")
                 try:
                     self.pool.stop()
@@ -2062,10 +2120,12 @@ class ScratchAttachBridge:
                     if cmd.startswith("NAV:"):
                         self.push_auto_url(cmd[4:].strip())
                         return
-                    if self._active_v8 and self.pool is not None:
-                        self._v8_last_used = time.monotonic()
-                        self.pool.execute_command(cmd)
-                        self.push_current_view(mode_override="dl")
+                    if self._active_v8:
+                        p = self._ensure_v8_pool()
+                        if p is not None:
+                            self._v8_last_used = time.monotonic()
+                            p.execute_command(cmd)
+                            self.push_current_view(mode_override="dl")
                     return
                 if self.pool is not None:
                     self.pool.execute_command(cmd)
@@ -2177,24 +2237,78 @@ def main() -> int:
             "frames_sent": frames_sent,
         }
 
+    shared_pool_lock = threading.Lock()
+    shared_pool_state: dict[str, Any] = {
+        "pool": None,
+        "last_used": 0.0,
+        "last_play_active": 0.0,
+    }
+
+    def _touch_play_activity() -> None:
+        now = time.monotonic()
+        shared_pool_state["last_play_active"] = now
+        shared_pool_state["last_used"] = now
+
+    def _get_shared_browser_pool() -> ChromiumPool | LiteBrowserPool:
+        with shared_pool_lock:
+            shared_pool_state["last_used"] = time.monotonic()
+            if shared_pool_state["pool"] is None:
+                p: ChromiumPool | LiteBrowserPool
+                try:
+                    cp = ChromiumPool(http_port=0)
+                    cp.start()
+                    p = cp
+                    print(f"[SharedPool] Started single Real ChromiumPool ({pathlib.Path(cp.bin).name}, CDP port {cp.cdp_port})", flush=True)
+                except Exception as exc:
+                    print(f"[SharedPool] Real ChromiumPool unavailable ({exc}); falling back to LiteBrowserPool", flush=True)
+                    p = LiteBrowserPool(http_port=0)
+                shared_pool_state["pool"] = p
+            return shared_pool_state["pool"]
+
+    def _reap_shared_pool_if_idle(idle_sec: float) -> bool:
+        with shared_pool_lock:
+            p = shared_pool_state["pool"]
+            if p is None:
+                return False
+            now = time.monotonic()
+            if now - shared_pool_state["last_play_active"] <= idle_sec:
+                return False
+            if now - shared_pool_state["last_used"] <= idle_sec:
+                return False
+            print("[Auto-Hybrid] Reclaiming RAM: shutting down idle shared Chromium (V8)...", flush=True)
+            try:
+                p.stop()
+            except Exception:
+                pass
+            shared_pool_state["pool"] = None
+            return True
+
     # Start lightweight healthcheck server FIRST so /play and /health never go down
     health_srv = None
     env_port = os.environ.get("PORT", "").strip()
     if env_port.isdigit():
-        health_srv = start_healthcheck_server(int(env_port), _health_info)
+        health_srv = start_healthcheck_server(
+            int(env_port),
+            _health_info,
+            pool_getter=_get_shared_browser_pool,
+            on_play_activity=_touch_play_activity,
+        )
 
     pool: ChromiumPool | None = None
     httpd = None
     if args.render_mode in ("dl", "fb"):
         pool = ChromiumPool(http_port=args.http_port)
         pool.start()
+        with shared_pool_lock:
+            shared_pool_state["pool"] = pool
+            shared_pool_state["last_used"] = time.monotonic()
         httpd = socketserver.ThreadingTCPServer(("127.0.0.1", args.http_port), make_http_handler(pool, 8766))
         httpd.allow_reuse_address = True
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         start_url = args.initial_url or f"http://127.0.0.1:{args.http_port}/newtab"
         pool.active_tab().navigate(start_url, wait_sec=4.0)
     elif args.render_mode == "auto":
-        print("[Auto-Hybrid] auto mode enabled: Scratch-First (<40MB) by default, lazy 512MB V8/Chromium ONLY for YouTube/SPAs!", flush=True)
+        print("[Auto-Hybrid] auto mode enabled: Scratch-First (<40MB) by default, single shared 512MB V8/Chromium for YouTube/SPAs & /play!", flush=True)
     else:
         print("[Scratch-First] dom mode enabled: ZERO Chromium (pure Python fetcher, < 40 MB RAM!)", flush=True)
 
@@ -2211,9 +2325,11 @@ def main() -> int:
                     tw_ad,
                     render_mode=args.render_mode,
                     raster_step=args.raster_step,
-                    ack_timeout=0.25,
+                    ack_timeout=0.65,
                     max_dom_chars=args.max_dom_chars,
                     reconnect_fn=lambda: connect_scratchattach_cloud("turbowarp", args.project_id, var_delay=0.0),
+                    shared_pool_getter=_get_shared_browser_pool,
+                    shared_pool_reaper=_reap_shared_pool_if_idle,
                 )
                 tw_br.fetcher = shared_fetcher
                 tw_br.start(push_initial=(args.render_mode in ("dl", "fb")))
@@ -2236,7 +2352,7 @@ def main() -> int:
     def _primary_supervisor() -> None:
         backoff = (5.0, 15.0, 30.0, 60.0)
         attempt = 0
-        ack_t = 0.85 if args.platform == "scratch" else 0.25
+        ack_t = 0.85 if args.platform == "scratch" else 0.65
         while not stop_main.is_set():
             try:
                 ad = connect_scratchattach_cloud(args.platform, args.project_id, var_delay=args.var_delay)
@@ -2248,6 +2364,8 @@ def main() -> int:
                     ack_timeout=ack_t,
                     max_dom_chars=args.max_dom_chars,
                     reconnect_fn=lambda: connect_scratchattach_cloud(args.platform, args.project_id, var_delay=args.var_delay),
+                    shared_pool_getter=_get_shared_browser_pool,
+                    shared_pool_reaper=_reap_shared_pool_if_idle,
                 )
                 br.fetcher = shared_fetcher
                 br.start(push_initial=(args.render_mode in ("dl", "fb")))
@@ -2325,7 +2443,13 @@ def main() -> int:
         if health_srv is not None:
             health_srv.shutdown()
             health_srv.server_close()
-        if pool is not None:
+        if shared_pool_state["pool"] is not None:
+            try:
+                shared_pool_state["pool"].stop()
+            except Exception:
+                pass
+            shared_pool_state["pool"] = None
+        elif pool is not None:
             pool.stop()
     return 0
 
