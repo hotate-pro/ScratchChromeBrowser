@@ -344,6 +344,11 @@ class CDPWebSocket:
         if b"101" not in resp[:hdr_end].splitlines()[0]:
             raise ConnectionError(f"CDP WebSocket handshake failed: {resp[:hdr_end]!r}")
         self._buf = bytearray(resp[hdr_end:])
+        self.sock.settimeout(None)
+        try:
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        except Exception:
+            pass
         self._lock = threading.Lock()
         self._next_id = 1
         self._pending: dict[int, tuple[threading.Event, dict[str, Any] | None]] = {}
@@ -388,7 +393,10 @@ class CDPWebSocket:
     def _read_loop(self) -> None:
         try:
             while not self._closed:
-                opcode, payload = self._read_frame()
+                try:
+                    opcode, payload = self._read_frame()
+                except (TimeoutError, socket.timeout):
+                    continue
                 if opcode == 0x08:
                     break
                 if opcode != 0x01:
@@ -433,6 +441,8 @@ class CDPWebSocket:
             self.sock.sendall(bytes(hdr) + masked_payload)
 
     def send(self, method: str, params: dict[str, Any] | None = None, timeout: float = 15.0) -> dict[str, Any]:
+        if self._closed:
+            raise ConnectionError(f"CDP WebSocket closed before {method}")
         ev = threading.Event()
         with self._lock:
             mid = self._next_id
@@ -858,7 +868,7 @@ class TabSession:
         self.ws.send("Page.enable")
         self.ws.send("Runtime.enable")
         try:
-            self.ws.send("Network.enable")
+            self.ws.send("Network.enable", {"maxTotalBufferSize": 0, "maxResourceBufferSize": 0, "maxPostDataSize": 0})
             self.ws.send("Network.setBlockedURLs", {"urls": BLOCKED_RESOURCE_PATTERNS})
         except Exception:
             pass
@@ -1428,8 +1438,43 @@ class ChromiumPool:
             lines.append(cl.replace("\n", " ")[:80])
         return "\n".join(lines)
 
+    def _ensure_alive_unlocked(self) -> None:
+        dead = (
+            self.proc is None
+            or self.proc.poll() is not None
+            or not self.tabs
+            or self.active_tab().ws._closed
+        )
+        if not dead:
+            return
+        print("[Chromium] Recovering dead/closed Chromium session...", flush=True)
+        for t in list(self.tabs):
+            try:
+                t.close()
+            except Exception:
+                pass
+        self.tabs.clear()
+        if self.proc is not None:
+            try:
+                self.proc.terminate()
+                self.proc.wait(timeout=3)
+            except Exception:
+                try:
+                    self.proc.kill()
+                except Exception:
+                    pass
+            self.proc = None
+        try:
+            shutil.rmtree(self.user_data, ignore_errors=True)
+        except Exception:
+            pass
+        self.user_data = pathlib.Path(tempfile.mkdtemp(prefix="scratch_chromium_"))
+        self.active_idx = 0
+        self.start()
+
     def execute_command(self, cmd: str) -> None:
         with self.lock:
+            self._ensure_alive_unlocked()
             tab = self.active_tab()
             if cmd == "HELLO":
                 tab.refresh_meta()
@@ -1633,6 +1678,7 @@ class ChromiumPool:
           - `kind == 1`: Compact RLE framebuffer (`mode="fb"`, `step=raster_step`)
         """
         with self.lock:
+            self._ensure_alive_unlocked()
             tab = self.active_tab()
             h = VP_H_DEVTOOLS if self.devtools_open else VP_H_NORMAL
             tab.set_viewport(VP_W, h)
@@ -1844,6 +1890,7 @@ class ChromiumPool:
     def capture_frame_and_hash(self) -> tuple[str, str, str, str]:
         """Return `(hash_hex, pal_d, meta_d, frame_d)` for the active viewport."""
         with self.lock:
+            self._ensure_alive_unlocked()
             tab = self.active_tab()
             h = VP_H_DEVTOOLS if self.devtools_open else VP_H_NORMAL
             tab.set_viewport(VP_W, h)
