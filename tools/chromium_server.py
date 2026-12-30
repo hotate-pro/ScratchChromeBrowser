@@ -1924,6 +1924,9 @@ def _get_sb3_glyph_renderer() -> _Sb3GlyphRenderer:
 def _load_lite_font(size: int = 12) -> ImageFont.FreeTypeFont | None:
     """Return a CJK-capable TrueType/OpenType font, or None to trigger `.sb3` glyph-atlas rendering."""
     candidates = [
+        str(ROOT / "fonts" / "NotoSansCJK-Regular.ttc"),
+        str(ROOT / "fonts" / "NotoSansJP-Regular.ttf"),
+        str(ROOT / "fonts" / "NotoSans-Regular.ttf"),
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/truetype/takao-gothic/TakaoPGothic.ttf",
