@@ -274,6 +274,84 @@ class ScratchAttachCloudAdapter:
                 pass
 
 
+SCRATCH_CLOUD_VARS = ("PING", "REQ", "REQ_SEQ", "ACK", "SEQ", "PAL", "META", "FRAME", "C4", "C5")
+
+
+def ensure_scratch_cloud_vars_registered(cloud: Any, project_id: str, verify_logs: bool = True) -> bool:
+    """
+    Re-register all 10 cloud variables on Official `clouddata.scratch.mit.edu`.
+    External `.sb3` / `project.json` API uploads often leave cloud variables unlinked
+    until `method: create` (or `method: rename` -> `<VAR>_R` -> `<VAR>`) is sent over WS.
+    """
+    pid = str(project_id).strip()
+    try:
+        import certifi
+        ctx = ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        ctx = ssl.create_default_context()
+
+    def _latest_ping_ts() -> int:
+        try:
+            url = f"https://clouddata.scratch.mit.edu/logs?projectid={pid}&limit=10&offset=0"
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 ScratchChrome/2.0"})
+            entries = json.loads(urllib.request.urlopen(req, timeout=6, context=ctx).read().decode("utf-8", errors="replace"))
+            if isinstance(entries, list):
+                return max((int(e.get("timestamp", 0) or 0) for e in entries if normalize_var_name(e.get("name", "")) == "PING"), default=0)
+        except Exception:
+            pass
+        return 0
+
+    try:
+        if not getattr(cloud, "active_connection", False):
+            cloud.connect()
+        before_ts = _latest_ping_ts() if verify_logs else 0
+
+        # Step 1: Send `method: create` for all 10 cloud variables
+        for vname in SCRATCH_CLOUD_VARS:
+            pkt = {
+                "method": "create",
+                "user": cloud.username,
+                "project_id": pid,
+                "name": "☁ " + vname,
+                "value": "2" if vname == "PING" else "0",
+            }
+            cloud._send_packet(pkt)
+            time.sleep(0.11)
+
+        if not verify_logs:
+            return True
+
+        # Verify write with a PING 3 -> 2 toggle
+        cloud.set_var("PING", "3")
+        time.sleep(0.15)
+        cloud.set_var("PING", "2")
+        time.sleep(1.2)
+        if _latest_ping_ts() > before_ts:
+            print(f"[scratchattach] Cloud vars verified active on scratch.mit.edu (project_id={pid}).", flush=True)
+            return True
+
+        # Step 2: Rename trick (`☁ <VAR>` -> `☁ <VAR>_R` -> `☁ <VAR>`) to force re-binding
+        print(f"[scratchattach] Cloud vars still quiet on {pid}; running WS rename re-bind...", flush=True)
+        for vname in SCRATCH_CLOUD_VARS:
+            old_n = "☁ " + vname
+            tmp_n = old_n + "_R"
+            cloud._send_packet({"method": "rename", "user": cloud.username, "project_id": pid, "name": old_n, "new_name": tmp_n})
+            time.sleep(0.12)
+            cloud._send_packet({"method": "rename", "user": cloud.username, "project_id": pid, "name": tmp_n, "new_name": old_n})
+            time.sleep(0.12)
+
+        cloud.set_var("PING", "3")
+        time.sleep(0.15)
+        cloud.set_var("PING", "2")
+        time.sleep(1.2)
+        ok = _latest_ping_ts() > before_ts
+        print(f"[scratchattach] Cloud var rename re-bind result for {pid}: ok={ok}", flush=True)
+        return ok
+    except Exception as exc:
+        print(f"[scratchattach] Cloud var registration check warning: {exc}", flush=True)
+        return False
+
+
 def connect_scratchattach_cloud(
     platform: str,
     project_id: str,
@@ -298,7 +376,9 @@ def connect_scratchattach_cloud(
         password = os.environ.get("SCRATCH_PASSWORD", "")
 
         if session_id:
-            session = sa.login_by_id(session_id, username=username or None)
+            clean_sid = session_id.strip().strip('"')
+            quoted_sid = f'"{clean_sid}"'
+            session = sa.login_by_id(quoted_sid, username=username or None)
         elif username and password:
             session = sa.login(username, password)
         else:
@@ -308,12 +388,15 @@ def connect_scratchattach_cloud(
             mode = input("認証方式 [1] パスワード  [2] scratchsessionsid Cookie (default=1): ").strip() or "1"
             if mode == "2":
                 session_id = getpass.getpass("scratchsessionsid (入力非表示): ").strip()
-                session = sa.login_by_id(session_id, username=username or None)
+                clean_sid = session_id.strip().strip('"')
+                quoted_sid = f'"{clean_sid}"'
+                session = sa.login_by_id(quoted_sid, username=username or None)
             else:
                 password = getpass.getpass("Scratch パスワード (入力非表示): ")
                 session = sa.login(username, password)
 
         cloud = session.connect_cloud(pid)
+        ensure_scratch_cloud_vars_registered(cloud, pid, verify_logs=True)
         delay = 0.10 if var_delay is None else var_delay
         print(f"[scratchattach] Connected to Official scratch.mit.edu cloud (project_id={pid}, batch-cooldown={delay}s)", flush=True)
         return ScratchAttachCloudAdapter(cloud, var_delay=delay, project_id=pid, is_official_scratch=True)
@@ -1624,7 +1707,9 @@ class ScratchAttachBridge:
                 self.last_cmd_at = time.time()
                 print(f"[scratchattach] CMD: {cmd[:80]}", flush=True)
                 if cmd == "HELLO":
-                    # Keep Scratch's native local chrome://newtab intact in auto/dom mode!
+                    # Toggle PING 3 -> 2 so clouddata.scratch.mit.edu / TurboWarp ALWAYS broadcasts
+                    # a fresh `☁ PING = 2` event even when PING was already 2!
+                    self.transport.set_var("PING", "3")
                     self.transport.set_var("PING", "2")
                     if self.render_mode in ("dl", "fb") and self.pool is not None:
                         self.push_current_view()

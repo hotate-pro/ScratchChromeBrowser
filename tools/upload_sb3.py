@@ -148,6 +148,12 @@ def main() -> int:
     print(f"[project.json] Overwriting project {pid} ({len(json.dumps(project_json)):,} B)...")
     resp = project.set_json(project_json)
     print(f"[OK] Saved! Response: {resp}")
+    try:
+        sys.path.insert(0, str(ROOT / "tools"))
+        from scratchattach_bridge import ensure_scratch_cloud_vars_registered
+        ensure_scratch_cloud_vars_registered(session.connect_cloud(pid), pid, verify_logs=True)
+    except Exception as exc:
+        print(f"[WARN] Cloud var re-registration skipped: {exc}")
     print(f"[OPEN] https://scratch.mit.edu/projects/{pid}/")
     return 0
 
