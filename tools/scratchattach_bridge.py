@@ -172,6 +172,7 @@ class ScratchAttachCloudAdapter:
             ctx = ssl.create_default_context()
         url = f"https://clouddata.scratch.mit.edu/logs?projectid={self.project_id}&limit=15&offset=0"
         last_ts = 0
+        seen_keys: set[tuple[int, str, str]] = set()
         initialized = False
         while not self._stop_logs.is_set():
             try:
@@ -180,18 +181,55 @@ class ScratchAttachCloudAdapter:
                     entries = json.loads(resp.read(120_000).decode("utf-8", errors="replace"))
                 if isinstance(entries, list) and entries:
                     if not initialized:
-                        last_ts = max(int(e.get("timestamp", 0) or 0) for e in entries)
+                        max_ts = max(int(e.get("timestamp", 0) or 0) for e in entries)
+                        last_ts = max_ts
                         initialized = True
+                        for e in entries:
+                            ev_ts = int(e.get("timestamp", 0) or 0)
+                            ev_name = normalize_var_name(e.get("name", ""))
+                            ev_val = str(e.get("value", ""))
+                            seen_keys.add((ev_ts, ev_name, ev_val))
+                        # Startup catch-up: if a recent (<=30s) REQ+REQ_SEQ pair is newer than
+                        # the latest SEQ/ACK reply, replay it immediately so waiting Scratch tabs wake up!
+                        latest_reply_ts = max(
+                            (int(e.get("timestamp", 0) or 0) for e in entries if normalize_var_name(e.get("name", "")) in ("SEQ", "ACK")),
+                            default=0,
+                        )
+                        latest_req_seq = None
+                        latest_req = None
+                        for e in sorted(entries, key=lambda x: int(x.get("timestamp", 0) or 0), reverse=True):
+                            ev_ts = int(e.get("timestamp", 0) or 0)
+                            if max_ts - ev_ts > 30_000 or ev_ts <= latest_reply_ts:
+                                continue
+                            ev_name = normalize_var_name(e.get("name", ""))
+                            if ev_name == "REQ_SEQ" and latest_req_seq is None:
+                                latest_req_seq = (ev_ts, str(e.get("value", "")))
+                            elif ev_name == "REQ" and latest_req is None and latest_req_seq is not None and ev_ts <= latest_req_seq[0]:
+                                latest_req = (ev_ts, str(e.get("value", "")))
+                            if latest_req is not None and latest_req_seq is not None:
+                                break
+                        if latest_req is not None and latest_req_seq is not None and self._callback:
+                            print(f"[scratchattach] Startup catch-up: replaying pending REQ_SEQ={latest_req_seq[1]}", flush=True)
+                            self._callback("REQ", latest_req[1])
+                            self._callback("REQ_SEQ", latest_req_seq[1])
                     else:
-                        new_items = [e for e in entries if int(e.get("timestamp", 0) or 0) > last_ts]
-                        new_items.sort(key=lambda e: int(e.get("timestamp", 0) or 0))
-                        for e in new_items:
-                            ts_val = int(e.get("timestamp", 0) or 0)
-                            if ts_val > last_ts:
-                                last_ts = ts_val
-                            var_name = normalize_var_name(e.get("name", ""))
-                            if var_name in ("REQ", "REQ_SEQ", "ACK") and self._callback:
-                                self._callback(var_name, str(e.get("value", "")))
+                        new_items: list[tuple[int, str, str]] = []
+                        for e in entries:
+                            ev_ts = int(e.get("timestamp", 0) or 0)
+                            ev_name = normalize_var_name(e.get("name", ""))
+                            ev_val = str(e.get("value", ""))
+                            key = (ev_ts, ev_name, ev_val)
+                            if ev_ts >= last_ts and key not in seen_keys:
+                                new_items.append(key)
+                        new_items.sort(key=lambda item: (item[0], 0 if item[1] == "REQ" else 1))
+                        for ev_ts, ev_name, ev_val in new_items:
+                            seen_keys.add((ev_ts, ev_name, ev_val))
+                            if ev_ts > last_ts:
+                                last_ts = ev_ts
+                            if ev_name in ("REQ", "REQ_SEQ", "ACK") and self._callback:
+                                self._callback(ev_name, ev_val)
+                        if len(seen_keys) > 200:
+                            seen_keys = {k for k in seen_keys if k[0] >= last_ts - 5000}
                 elif not initialized:
                     initialized = True
             except Exception:
@@ -1348,6 +1386,9 @@ class ScratchAttachBridge:
         self.fetcher = CompactHTMLFetcher()
         self.reasm = CommandReassembler(self.chars)
         self.frame_id = 0
+        self.last_cmd = ""
+        self.last_cmd_at = 0.0
+        self.frames_sent = 0
         self._ack_val = -1
         self._ack_event = threading.Event()
         self._cmd_lock = threading.Lock()
@@ -1492,10 +1533,11 @@ class ScratchAttachBridge:
                     if self._ack_val == seq:
                         break
                     if attempt + 1 < max_attempts:
-                        print(f"[scratchattach] ACK timeout on burst {bidx}/{total_bursts} (seq={seq}), retrying...")
+                        print(f"[scratchattach] ACK timeout on burst {bidx}/{total_bursts} (seq={seq}), retrying...", flush=True)
 
+        self.frames_sent += 1
         stats = {"kind": kind, "digits": len(env_digits), "bursts": total_bursts, "label": label}
-        print(f"[scratchattach] Sent frame #{self.frame_id} (kind={kind}, {len(env_digits):,} digits, {total_bursts} bursts) {label}")
+        print(f"[scratchattach] Sent frame #{self.frame_id} (kind={kind}, {len(env_digits):,} digits, {total_bursts} bursts) {label}", flush=True)
         return stats
 
     def build_dom_envelope(self, url: str, title: str, compact_html: str) -> tuple[int, str]:
@@ -1578,7 +1620,9 @@ class ScratchAttachBridge:
     def _run_cmd_and_push(self, cmd: str) -> None:
         with self._cmd_lock:
             try:
-                print(f"[scratchattach] CMD: {cmd[:80]}")
+                self.last_cmd = cmd[:80]
+                self.last_cmd_at = time.time()
+                print(f"[scratchattach] CMD: {cmd[:80]}", flush=True)
                 if cmd == "HELLO":
                     # Keep Scratch's native local chrome://newtab intact in auto/dom mode!
                     self.transport.set_var("PING", "2")
@@ -1657,23 +1701,59 @@ def main() -> int:
     args = ap.parse_args()
 
     if not args.project_id:
-        print("[ERROR] SCRATCH_PROJECT_ID 環境変数または --project-id を指定してください。")
+        print("[ERROR] SCRATCH_PROJECT_ID 環境変数または --project-id を指定してください。", flush=True)
         return 1
 
-    # Start lightweight healthcheck server automatically when PORT is set (belmo.io / Render)
+    started_at = time.monotonic()
+    stop_main = threading.Event()
+    status_lock = threading.Lock()
+    status_state: dict[str, Any] = {
+        "scratch_connected": False,
+        "scratch_error": "",
+        "turbowarp_connected": False,
+        "turbowarp_error": "",
+    }
+    primary_holder: dict[str, Any] = {"adapter": None, "bridge": None}
+    tw_holder: dict[str, Any] = {"adapter": None, "bridge": None}
+    shared_fetcher = CompactHTMLFetcher()
+
+    def _health_info() -> dict[str, Any]:
+        pb = primary_holder.get("bridge")
+        tb = tw_holder.get("bridge")
+        last_cmd = ""
+        frames_sent = 0
+        if pb is not None:
+            frames_sent += int(getattr(pb, "frames_sent", 0))
+            if getattr(pb, "last_cmd", ""):
+                last_cmd = pb.last_cmd
+        if tb is not None:
+            frames_sent += int(getattr(tb, "frames_sent", 0))
+            if not last_cmd and getattr(tb, "last_cmd", ""):
+                last_cmd = tb.last_cmd
+        with status_lock:
+            sc_ok = bool(status_state["scratch_connected"])
+            sc_err = str(status_state["scratch_error"])
+            tw_ok = bool(status_state["turbowarp_connected"])
+            tw_err = str(status_state["turbowarp_error"])
+        return {
+            "ok": True,
+            "service": "ScratchChrome scratchattach Bridge",
+            "project_id": args.project_id,
+            "render_mode": args.render_mode,
+            "uptime_sec": int(time.monotonic() - started_at),
+            "scratch_connected": sc_ok,
+            "scratch_error": sc_err,
+            "turbowarp_connected": tw_ok,
+            "turbowarp_error": tw_err,
+            "last_cmd": last_cmd,
+            "frames_sent": frames_sent,
+        }
+
+    # Start lightweight healthcheck server FIRST so /play and /health never go down
     health_srv = None
     env_port = os.environ.get("PORT", "").strip()
     if env_port.isdigit():
-        health_srv = start_healthcheck_server(
-            int(env_port),
-            lambda: {
-                "ok": True,
-                "service": "ScratchChrome scratchattach Bridge",
-                "platform": args.platform,
-                "project_id": args.project_id,
-                "render_mode": args.render_mode,
-            },
-        )
+        health_srv = start_healthcheck_server(int(env_port), _health_info)
 
     pool: ChromiumPool | None = None
     httpd = None
@@ -1686,63 +1766,131 @@ def main() -> int:
         start_url = args.initial_url or f"http://127.0.0.1:{args.http_port}/newtab"
         pool.active_tab().navigate(start_url, wait_sec=4.0)
     elif args.render_mode == "auto":
-        print("[Auto-Hybrid] auto mode enabled: Scratch-First (<40MB) by default, lazy 512MB V8/Chromium ONLY for YouTube/SPAs!")
+        print("[Auto-Hybrid] auto mode enabled: Scratch-First (<40MB) by default, lazy 512MB V8/Chromium ONLY for YouTube/SPAs!", flush=True)
     else:
-        print("[Scratch-First] dom mode enabled: ZERO Chromium (pure Python fetcher, < 40 MB RAM!)")
+        print("[Scratch-First] dom mode enabled: ZERO Chromium (pure Python fetcher, < 40 MB RAM!)", flush=True)
 
-    adapter = connect_scratchattach_cloud(args.platform, args.project_id, var_delay=args.var_delay)
-    ack_t = 0.85 if args.platform == "scratch" else 0.25
-    bridge = ScratchAttachBridge(
-        pool,
-        adapter,
-        render_mode=args.render_mode,
-        raster_step=args.raster_step,
-        ack_timeout=ack_t,
-        max_dom_chars=args.max_dom_chars,
-        reconnect_fn=lambda: connect_scratchattach_cloud(args.platform, args.project_id, var_delay=args.var_delay),
-    )
-    tw_adapter = None
-    tw_bridge = None
-    try:
-        bridge.start(push_initial=(args.render_mode in ("dl", "fb")))
-        if args.platform == "scratch" and os.environ.get("DISABLE_TW_MIRROR", "").strip() != "1":
+    # Start TurboWarp bridge independently BEFORE Official Scratch login so a Scratch login/rate-limit
+    # error can never block TurboWarp or /play!
+    def _start_turbowarp_bridge() -> None:
+        backoff = (5.0, 15.0, 30.0, 60.0)
+        attempt = 0
+        while not stop_main.is_set():
             try:
-                tw_adapter = connect_scratchattach_cloud("turbowarp", args.project_id, var_delay=0.0)
-                tw_bridge = ScratchAttachBridge(
+                tw_ad = connect_scratchattach_cloud("turbowarp", args.project_id, var_delay=0.0)
+                tw_br = ScratchAttachBridge(
                     pool,
-                    tw_adapter,
+                    tw_ad,
                     render_mode=args.render_mode,
                     raster_step=args.raster_step,
                     ack_timeout=0.25,
                     max_dom_chars=args.max_dom_chars,
                     reconnect_fn=lambda: connect_scratchattach_cloud("turbowarp", args.project_id, var_delay=0.0),
                 )
-                tw_bridge.fetcher = bridge.fetcher
-                tw_bridge.start(push_initial=(args.render_mode in ("dl", "fb")))
-                print(
-                    f"[scratchattach] Dual-Cloud active: Official scratch.mit.edu + TurboWarp "
-                    f"(https://turbowarp.org/{args.project_id}) both listening!",
-                    flush=True,
-                )
+                tw_br.fetcher = shared_fetcher
+                tw_br.start(push_initial=(args.render_mode in ("dl", "fb")))
+                tw_holder["adapter"] = tw_ad
+                tw_holder["bridge"] = tw_br
+                with status_lock:
+                    status_state["turbowarp_connected"] = True
+                    status_state["turbowarp_error"] = ""
+                print(f"[OPEN] TurboWarp: https://turbowarp.org/{args.project_id} (ログイン不要・高速起動)", flush=True)
+                return
             except Exception as tw_exc:
-                print(f"[scratchattach] TurboWarp mirror skipped ({tw_exc})", flush=True)
-        if args.platform == "turbowarp":
-            print(f"[OPEN] TurboWarp: https://turbowarp.org/{args.project_id}", flush=True)
-        else:
-            print(f"[OPEN] Scratch  : https://scratch.mit.edu/projects/{args.project_id}/", flush=True)
-            print(f"[OPEN] TurboWarp: https://turbowarp.org/{args.project_id} (ログイン不要・高速起動)", flush=True)
+                with status_lock:
+                    status_state["turbowarp_connected"] = False
+                    status_state["turbowarp_error"] = str(tw_exc)[:180]
+                wait_s = backoff[min(attempt, len(backoff) - 1)]
+                print(f"[scratchattach] TurboWarp connect failed ({tw_exc}); retrying in {int(wait_s)}s...", flush=True)
+                attempt += 1
+                stop_main.wait(timeout=wait_s)
+
+    def _primary_supervisor() -> None:
+        backoff = (5.0, 15.0, 30.0, 60.0)
+        attempt = 0
+        ack_t = 0.85 if args.platform == "scratch" else 0.25
+        while not stop_main.is_set():
+            try:
+                ad = connect_scratchattach_cloud(args.platform, args.project_id, var_delay=args.var_delay)
+                br = ScratchAttachBridge(
+                    pool,
+                    ad,
+                    render_mode=args.render_mode,
+                    raster_step=args.raster_step,
+                    ack_timeout=ack_t,
+                    max_dom_chars=args.max_dom_chars,
+                    reconnect_fn=lambda: connect_scratchattach_cloud(args.platform, args.project_id, var_delay=args.var_delay),
+                )
+                br.fetcher = shared_fetcher
+                br.start(push_initial=(args.render_mode in ("dl", "fb")))
+                primary_holder["adapter"] = ad
+                primary_holder["bridge"] = br
+                with status_lock:
+                    if args.platform == "scratch":
+                        status_state["scratch_connected"] = True
+                        status_state["scratch_error"] = ""
+                    else:
+                        status_state["turbowarp_connected"] = True
+                        status_state["turbowarp_error"] = ""
+                print(f"[OPEN] Scratch  : https://scratch.mit.edu/projects/{args.project_id}/", flush=True)
+                return
+            except Exception as exc:
+                with status_lock:
+                    if args.platform == "scratch":
+                        status_state["scratch_connected"] = False
+                        status_state["scratch_error"] = str(exc)[:180]
+                    else:
+                        status_state["turbowarp_connected"] = False
+                        status_state["turbowarp_error"] = str(exc)[:180]
+                wait_s = backoff[min(attempt, len(backoff) - 1)]
+                print(f"[scratchattach] Primary ({args.platform}) connect failed ({exc}); retrying in {int(wait_s)}s...", flush=True)
+                attempt += 1
+                stop_main.wait(timeout=wait_s)
+
+    def _keepalive_loop(public_url: str) -> None:
+        target = public_url.rstrip("/") + "/health"
+        try:
+            import certifi
+            ctx = ssl.create_default_context(cafile=certifi.where())
+        except Exception:
+            ctx = ssl.create_default_context()
+        while not stop_main.wait(timeout=240.0):
+            try:
+                req = urllib.request.Request(target, headers={"User-Agent": "ScratchChrome-Keepalive/2.0"})
+                with urllib.request.urlopen(req, timeout=10, context=ctx):
+                    pass
+            except Exception:
+                pass
+
+    keepalive_url = (
+        os.environ.get("KEEPALIVE_URL")
+        or os.environ.get("PUBLIC_URL")
+        or os.environ.get("BELMO_PUBLIC_URL")
+        or ""
+    ).strip()
+    if keepalive_url.startswith(("http://", "https://")):
+        threading.Thread(target=_keepalive_loop, args=(keepalive_url,), daemon=True).start()
+        print(f"[keepalive] Self-ping active every 240s -> {keepalive_url.rstrip('/')}/health", flush=True)
+
+    try:
+        if args.platform == "scratch" and os.environ.get("DISABLE_TW_MIRROR", "").strip() != "1":
+            threading.Thread(target=_start_turbowarp_bridge, daemon=True).start()
+        threading.Thread(target=_primary_supervisor, daemon=True).start()
         print("[INFO] Ctrl+C で終了します。", flush=True)
         while True:
             time.sleep(0.5)
     except KeyboardInterrupt:
         print("\nShutting down scratchattach bridge.", flush=True)
     finally:
-        if tw_bridge is not None:
-            tw_bridge.close()
-        if tw_adapter is not None:
-            tw_adapter.close()
-        bridge.close()
-        adapter.close()
+        stop_main.set()
+        if tw_holder["bridge"] is not None:
+            tw_holder["bridge"].close()
+        if tw_holder["adapter"] is not None:
+            tw_holder["adapter"].close()
+        if primary_holder["bridge"] is not None:
+            primary_holder["bridge"].close()
+        if primary_holder["adapter"] is not None:
+            primary_holder["adapter"].close()
         if httpd is not None:
             httpd.shutdown()
             httpd.server_close()
