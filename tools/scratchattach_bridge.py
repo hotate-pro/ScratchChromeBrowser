@@ -178,7 +178,9 @@ class ScratchAttachCloudAdapter:
         initialized = False
         poll_count = 0
         poll_error_count = 0
+        diag_error_count = 0
         last_observed: dict[str, tuple[int, str]] = {}
+        last_sample100: dict[str, tuple[int, str]] = {}
         while not self._stop_logs.is_set():
             try:
                 req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 ScratchChrome/2.0"})
@@ -215,6 +217,48 @@ class ScratchAttachCloudAdapter:
                             f"entries={len(entries)} newest_ts={newest_ts}",
                             flush=True,
                         )
+                    # Read-only wider sample: determine whether the 15-entry callback
+                    # window is dropping ACKs when several cloud updates arrive quickly.
+                    if poll_count % 5 == 0:
+                        try:
+                            sample_url = url.replace("&limit=15&", "&limit=100&")
+                            sample_req = urllib.request.Request(
+                                sample_url,
+                                headers={"User-Agent": "Mozilla/5.0 ScratchChrome/2.0"},
+                            )
+                            with urllib.request.urlopen(sample_req, timeout=6, context=ctx) as sample_resp:
+                                sample_entries = json.loads(
+                                    sample_resp.read(240_000).decode("utf-8", errors="replace")
+                                )
+                            if isinstance(sample_entries, list):
+                                sample_latest: dict[str, tuple[int, str]] = {}
+                                for entry in sample_entries:
+                                    sample_ts = int(entry.get("timestamp", 0) or 0)
+                                    sample_name = normalize_var_name(entry.get("name", ""))
+                                    if sample_name not in ("PING", "SEQ", "ACK"):
+                                        continue
+                                    sample_value = str(entry.get("value", ""))
+                                    previous = sample_latest.get(sample_name)
+                                    if previous is None or sample_ts > previous[0]:
+                                        sample_latest[sample_name] = (sample_ts, sample_value)
+                                for sample_name in ("PING", "SEQ", "ACK"):
+                                    sample_value = sample_latest.get(sample_name)
+                                    if sample_value is not None and last_sample100.get(sample_name) != sample_value:
+                                        print(
+                                            f"[scratchattach] HTTP /logs sample100 OBS {sample_name}="
+                                            f"{sample_value[1]} ts={sample_value[0]} "
+                                            f"entries={len(sample_entries)}",
+                                            flush=True,
+                                        )
+                                        last_sample100[sample_name] = sample_value
+                        except Exception as sample_exc:
+                            diag_error_count += 1
+                            if diag_error_count == 1 or diag_error_count % 20 == 0:
+                                print(
+                                    f"[scratchattach] HTTP /logs sample100 error #{diag_error_count}: "
+                                    f"{type(sample_exc).__name__}: {str(sample_exc)[:180]}",
+                                    flush=True,
+                                )
                 if isinstance(entries, list) and entries:
                     if not initialized:
                         max_ts = max(int(e.get("timestamp", 0) or 0) for e in entries)
