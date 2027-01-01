@@ -38,6 +38,7 @@ from scratchattach_bridge import (
     find_pending_startup_request,
     normalize_var_name,
     validate_cloud_value,
+    verify_official_scratch_session,
 )
 
 
@@ -135,6 +136,31 @@ def main() -> int:
     ]
     assert find_pending_startup_request(expired_boundary, now_ms) is None
     print("[Gate 5.0] Startup catch-up wall-clock age guard: PASS")
+
+    # Gate 5.0b: Official Scratch sessions must be validated, not merely decoded.
+    class FakeSession:
+        def __init__(self, *, username="server_account", valid=True, new_scratcher=False, banned=False):
+            self.username = username
+            self.valid = valid
+            self.new_scratcher = new_scratcher
+            self.banned = banned
+
+        def update(self):
+            return self.valid
+
+    assert verify_official_scratch_session(FakeSession(), "server_account") == "server_account"
+    for fake, expected_error in [
+        (FakeSession(valid=False), "rejected"),
+        (FakeSession(new_scratcher=True), "New Scratcher"),
+        (FakeSession(banned=True), "banned"),
+        (FakeSession(username="different_account"), "does not match"),
+    ]:
+        try:
+            verify_official_scratch_session(fake, "server_account")
+            raise AssertionError("Invalid Official Scratch session was accepted")
+        except RuntimeError as exc:
+            assert expected_error in str(exc), str(exc)
+    print("[Gate 5.0b] Official Scratch session validation: PASS")
 
     # Gate 5.1: Verify real scratchattach import & adapter validation
     import scratchattach as sa
