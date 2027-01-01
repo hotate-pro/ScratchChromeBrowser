@@ -192,17 +192,21 @@ class ScratchAttachCloudAdapter:
                     for entry in entries:
                         observed_ts = int(entry.get("timestamp", 0) or 0)
                         observed_name = normalize_var_name(entry.get("name", ""))
-                        if observed_name not in ("PING", "SEQ", "ACK"):
+                        if observed_name not in ("PING", "SEQ", "ACK", "PAL", "META", "FRAME", "C4", "C5"):
                             continue
                         observed_value = str(entry.get("value", ""))
                         previous = latest_by_name.get(observed_name)
                         if previous is None or observed_ts > previous[0]:
                             latest_by_name[observed_name] = (observed_ts, observed_value)
-                    for observed_name in ("PING", "SEQ", "ACK"):
+                    for observed_name in ("PING", "PAL", "META", "FRAME", "C4", "C5", "SEQ", "ACK"):
                         observed = latest_by_name.get(observed_name)
                         if observed is not None and last_observed.get(observed_name) != observed:
+                            if observed_name in ("PING", "SEQ", "ACK"):
+                                observed_text = observed[1]
+                            else:
+                                observed_text = f"<{len(observed[1])} digits>"
                             print(
-                                f"[scratchattach] HTTP /logs OBS {observed_name}={observed[1]} "
+                                f"[scratchattach] HTTP /logs OBS {observed_name}={observed_text} "
                                 f"ts={observed[0]} entries={len(entries)}",
                                 flush=True,
                             )
@@ -235,18 +239,22 @@ class ScratchAttachCloudAdapter:
                                 for entry in sample_entries:
                                     sample_ts = int(entry.get("timestamp", 0) or 0)
                                     sample_name = normalize_var_name(entry.get("name", ""))
-                                    if sample_name not in ("PING", "SEQ", "ACK"):
+                                    if sample_name not in ("PING", "SEQ", "ACK", "PAL", "META", "FRAME", "C4", "C5"):
                                         continue
                                     sample_value = str(entry.get("value", ""))
                                     previous = sample_latest.get(sample_name)
                                     if previous is None or sample_ts > previous[0]:
                                         sample_latest[sample_name] = (sample_ts, sample_value)
-                                for sample_name in ("PING", "SEQ", "ACK"):
+                                for sample_name in ("PING", "PAL", "META", "FRAME", "C4", "C5", "SEQ", "ACK"):
                                     sample_value = sample_latest.get(sample_name)
                                     if sample_value is not None and last_sample100.get(sample_name) != sample_value:
+                                        if sample_name in ("PING", "SEQ", "ACK"):
+                                            sample_text = sample_value[1]
+                                        else:
+                                            sample_text = f"<{len(sample_value[1])} digits>"
                                         print(
                                             f"[scratchattach] HTTP /logs sample100 OBS {sample_name}="
-                                            f"{sample_value[1]} ts={sample_value[0]} "
+                                            f"{sample_text} ts={sample_value[0]} "
                                             f"entries={len(sample_entries)}",
                                             flush=True,
                                         )
