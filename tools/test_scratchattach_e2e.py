@@ -53,6 +53,7 @@ class StrictScratch256Cloud:
         self.callback: Callable[[str, str], None] | None = None
         self.total_sets = 0
         self.max_len_seen = 0
+        self.set_history: list[tuple[str, str]] = []
         self.bridge_seen_cmds: list[str] = []
 
     def on_set(self, cb: Callable[[str, str], None]) -> None:
@@ -64,6 +65,7 @@ class StrictScratch256Cloud:
         if clean not in self.vars and len(self.vars) >= 10:
             raise AssertionError(f"Exceeded Official Scratch 10 cloud variable cap: {list(self.vars)} + {clean}")
         self.vars[clean] = sval
+        self.set_history.append((clean, sval))
         self.total_sets += 1
         self.max_len_seen = max(self.max_len_seen, len(sval))
 
@@ -152,6 +154,27 @@ def main() -> int:
         pool.active_tab().navigate(f"http://127.0.0.1:{http_port}/newtab", wait_sec=0.5)
         bridge.start(push_initial=True)
         assert vm.vars["RENDER_MODE"] == "dl_cloud", f"Expected dl_cloud, got {vm.vars['RENDER_MODE']}"
+        startup_ping = [value for name, value in cloud.set_history if name == "PING"]
+        assert startup_ping[:2] == ["3", "2"], (
+            f"Startup must force a fresh PING=3 -> PING=2 event, got {startup_ping[:2]}"
+        )
+        print("[Gate 5.1b] Startup PING re-announcement (3 -> 2): PASS")
+
+        # Simulate scratchattach's CloudEvents on_reconnect notification and verify
+        # the bridge sends another fresh PING transition without blocking the reader.
+        ping_count_before_reconnect = len(startup_ping)
+        bridge._handle_var_update("_CLOUD_RECONNECTED", "")
+        reconnect_deadline = time.monotonic() + 3.0
+        while time.monotonic() < reconnect_deadline:
+            current_ping = [value for name, value in cloud.set_history if name == "PING"]
+            if len(current_ping) >= ping_count_before_reconnect + 2:
+                break
+            time.sleep(0.05)
+        current_ping = [value for name, value in cloud.set_history if name == "PING"]
+        assert current_ping[ping_count_before_reconnect:ping_count_before_reconnect + 2] == ["3", "2"], (
+            f"CloudEvents reconnect must force PING=3 -> PING=2, got {current_ping}"
+        )
+        print("[Gate 5.1c] CloudEvents reconnect PING re-announcement: PASS")
 
         # Gate 5.2: Multi-packet REQ (> 95 chars -> 2 chunks, each <= 241 digits!)
         long_url = f"http://127.0.0.1:{http_port}/corp-demo?ref=" + ("scratchattach_256_" * 4)

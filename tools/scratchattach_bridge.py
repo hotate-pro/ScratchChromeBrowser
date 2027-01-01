@@ -63,6 +63,8 @@ from mhtml_to_scratch import _image_bytes_to_data_px
 DATA_CHANNELS = ("PAL", "META", "FRAME", "C4", "C5")
 CHUNK_PAYLOAD_DIGITS = 255  # '1' guard + 255 payload = 256 digits (100% of Scratch cap!)
 BURST_PAYLOAD_DIGITS = CHUNK_PAYLOAD_DIGITS * len(DATA_CHANNELS)  # 1,275 digits/burst
+PING_REANNOUNCE_INTERVAL = 30.0
+PING_TOGGLE_DELAY = 0.15
 
 
 def validate_cloud_value(name: str, value: Any) -> str:
@@ -252,6 +254,14 @@ class ScratchAttachCloudAdapter:
         def on_ready() -> None:
             print("[scratchattach] Cloud event listener ready.", flush=True)
 
+        @events.event
+        def on_reconnect() -> None:
+            # scratchattach calls this after its CloudEvents reader reconnects.
+            # Re-announce PING so Scratch projects that remained at PING=0 wake up.
+            print("[scratchattach] Cloud event stream reconnected; scheduling PING re-announcement.", flush=True)
+            if self._callback:
+                self._callback("_CLOUD_RECONNECTED", "")
+
         events.start(thread=True, ignore_exceptions=True)
 
         if self.is_official_scratch and self.project_id and self._logs_thread is None:
@@ -396,7 +406,16 @@ def connect_scratchattach_cloud(
                 session = sa.login(username, password)
 
         cloud = session.connect_cloud(pid)
-        ensure_scratch_cloud_vars_registered(cloud, pid, verify_logs=True)
+        registration_verified = ensure_scratch_cloud_vars_registered(cloud, pid, verify_logs=True)
+        if not registration_verified:
+            try:
+                cloud.disconnect()
+            except Exception:
+                pass
+            raise RuntimeError(
+                "Scratch cloud variables could not be verified after registration/rebind; "
+                "the supervisor will retry instead of reporting a false connected state."
+            )
         delay = 0.20 if var_delay is None else var_delay
         print(f"[scratchattach] Connected to Official scratch.mit.edu cloud (project_id={pid}, batch-cooldown={delay}s)", flush=True)
         return ScratchAttachCloudAdapter(cloud, var_delay=delay, project_id=pid, is_official_scratch=True)
@@ -1858,6 +1877,10 @@ class ScratchAttachBridge:
         self._send_lock = threading.Lock()
         self._rx_lock = threading.Lock()
         self._pool_lock = threading.Lock()
+        self._reconnect_lock = threading.Lock()
+        self._event_reconnect_lock = threading.Lock()
+        self._event_reconnect_guard = threading.Lock()
+        self._last_event_reconnect_at = 0.0
         self._active_v8 = render_mode in ("dl", "fb")
         self._v8_last_used = 0.0
         self._stop_event = threading.Event()
@@ -1866,30 +1889,77 @@ class ScratchAttachBridge:
         if reconnect_fn is not None:
             threading.Thread(target=self._cloud_heartbeat_loop, daemon=True).start()
 
-    def _cloud_heartbeat_loop(self) -> None:
-        """Keep `☁ PING = 2` alive on scratch.mit.edu / TurboWarp and auto-reconnect dropped sockets."""
-        while not self._stop_event.wait(timeout=180.0):
-            try:
-                if self._send_lock.acquire(blocking=False):
+    def _announce_ping(self, reason: str, *, blocking: bool = True) -> bool:
+        """Force a fresh cloud event with PING=3 -> PING=2.
+
+        Writing 2 when the cloud variable is already 2 may not produce a new
+        event for Scratch clients that are still waiting at PING=0.
+        """
+        acquired = self._send_lock.acquire(blocking=blocking)
+        if not acquired:
+            return False
+        try:
+            transport = self.transport
+            transport.set_var("PING", "3")
+            time.sleep(PING_TOGGLE_DELAY)
+            transport.set_var("PING", "2")
+            print(f"[scratchattach] PING re-announced ({reason}).", flush=True)
+            return True
+        finally:
+            self._send_lock.release()
+
+    def _reconnect_cloud(self, cause: str) -> bool:
+        """Reconnect the cloud transport with bounded backoff, then wake Scratch clients."""
+        if self.reconnect_fn is None:
+            return False
+        if not self._reconnect_lock.acquire(blocking=False):
+            return False
+
+        retry_delays = (5.0, 15.0, 30.0, 60.0)
+        try:
+            for attempt, delay in enumerate(retry_delays, 1):
+                if self._stop_event.wait(timeout=delay):
+                    return False
+                candidate = None
+                try:
+                    old_transport = self.transport
                     try:
-                        self.transport.set_var("PING", "2")
-                    finally:
-                        self._send_lock.release()
-            except Exception as exc:
-                print(f"[scratchattach] Heartbeat failed ({exc}); attempting reconnect...", flush=True)
-                if self.reconnect_fn is not None:
-                    try:
+                        old_transport.close()
+                    except Exception:
+                        pass
+
+                    candidate = self.reconnect_fn()
+                    # Publish the replacement before starting its event thread so
+                    # an immediate ACK callback cannot write through the stale socket.
+                    self.transport = candidate
+                    candidate.on_set(self._handle_var_update)
+                    self._announce_ping(f"transport reconnect #{attempt}")
+                    print(f"[scratchattach] Cloud transport reconnected after: {cause}", flush=True)
+                    return True
+                except Exception as reconnect_error:
+                    if candidate is not None:
                         try:
-                            self.transport.close()
+                            candidate.close()
                         except Exception:
                             pass
-                        new_tr = self.reconnect_fn()
-                        new_tr.on_set(self._handle_var_update)
-                        new_tr.set_var("PING", "2")
-                        self.transport = new_tr
-                        print("[scratchattach] Reconnected cloud adapter successfully.", flush=True)
-                    except Exception as r_exc:
-                        print(f"[scratchattach] Reconnect failed: {r_exc}", flush=True)
+                    print(
+                        f"[scratchattach] Cloud reconnect attempt {attempt}/{len(retry_delays)} failed "
+                        f"({reconnect_error}); next retry in {int(delay)}s.",
+                        flush=True,
+                    )
+            print("[scratchattach] Cloud reconnect retries exhausted; heartbeat will retry.", flush=True)
+            return False
+        finally:
+            self._reconnect_lock.release()
+
+    def _cloud_heartbeat_loop(self) -> None:
+        """Re-announce PING regularly and recover a dead cloud write connection."""
+        while not self._stop_event.wait(timeout=PING_REANNOUNCE_INTERVAL):
+            try:
+                self._announce_ping("heartbeat", blocking=False)
+            except Exception as exc:
+                print(f"[scratchattach] Heartbeat failed ({exc}); attempting reconnect...", flush=True)
+                self._reconnect_cloud(str(exc))
 
     def _ensure_v8_pool(self) -> ChromiumPool | None:
         with self._pool_lock:
@@ -1944,15 +2014,44 @@ class ScratchAttachBridge:
 
     def start(self, push_initial: bool = True) -> None:
         self.transport.on_set(self._handle_var_update)
-        self.transport.set_var("PING", "2")
+        self._announce_ping("bridge startup")
         if push_initial and self.render_mode in ("dl", "fb"):
             self.push_current_view()
+
+    def _schedule_event_reconnect_announcement(self) -> None:
+        """Debounce CloudEvents reconnect notifications and re-wake the Scratch project."""
+        now = time.monotonic()
+        with self._event_reconnect_guard:
+            if now - self._last_event_reconnect_at < PING_REANNOUNCE_INTERVAL:
+                return
+            self._last_event_reconnect_at = now
+            if not self._event_reconnect_lock.acquire(blocking=False):
+                return
+
+        def worker() -> None:
+            try:
+                # Let scratchattach finish its source_stream reconnect before writing.
+                if self._stop_event.wait(timeout=0.5):
+                    return
+                try:
+                    self._announce_ping("event stream reconnect")
+                except Exception as exc:
+                    print(f"[scratchattach] PING announce after event reconnect failed ({exc}).", flush=True)
+                    self._reconnect_cloud(str(exc))
+            finally:
+                self._event_reconnect_lock.release()
+
+        threading.Thread(target=worker, name="scratchchrome-cloud-reannounce", daemon=True).start()
 
     def _handle_var_update(self, name: str, value: str) -> None:
         clean = normalize_var_name(name)
         sval = str(value).strip()
         with self._rx_lock:
-            if clean == "ACK":
+            if clean == "_CLOUD_RECONNECTED":
+                # Do not block scratchattach's event-reader thread or spawn an
+                # unbounded number of PING writers during repeated disconnects.
+                self._schedule_event_reconnect_announcement()
+            elif clean == "ACK":
                 try:
                     self._ack_val = int(float(sval))
                     self._ack_event.set()
@@ -2101,10 +2200,8 @@ class ScratchAttachBridge:
                 self.last_cmd_at = time.time()
                 print(f"[scratchattach] CMD: {cmd[:80]}", flush=True)
                 if cmd == "HELLO":
-                    # Toggle PING 3 -> 2 so clouddata.scratch.mit.edu / TurboWarp ALWAYS broadcasts
-                    # a fresh `☁ PING = 2` event even when PING was already 2!
-                    self.transport.set_var("PING", "3")
-                    self.transport.set_var("PING", "2")
+                    # Use the same explicit transition as startup and heartbeat.
+                    self._announce_ping("HELLO")
                     if self.render_mode in ("dl", "fb") and self.pool is not None:
                         self.push_current_view()
                     return
