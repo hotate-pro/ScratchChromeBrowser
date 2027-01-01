@@ -408,13 +408,18 @@ def connect_scratchattach_cloud(
         cloud = session.connect_cloud(pid)
         registration_verified = ensure_scratch_cloud_vars_registered(cloud, pid, verify_logs=True)
         if not registration_verified:
-            try:
-                cloud.disconnect()
-            except Exception:
-                pass
-            raise RuntimeError(
-                "Scratch cloud variables could not be verified after registration/rebind; "
-                "the supervisor will retry instead of reporting a false connected state."
+            # HTTP /logs is an auxiliary verification path, not the WebSocket
+            # connection itself. It can lag or be unavailable while the Cloud
+            # WebSocket is still active; do not tear down a working transport
+            # solely because this secondary signal did not advance.
+            if not getattr(cloud, "active_connection", False):
+                raise RuntimeError(
+                    "Scratch cloud WebSocket disconnected during variable registration."
+                )
+            print(
+                "[scratchattach] Cloud variable activity was not confirmed via HTTP /logs; "
+                "keeping the active WebSocket and continuing with runtime PING/CloudEvents recovery.",
+                flush=True,
             )
         delay = 0.20 if var_delay is None else var_delay
         print(f"[scratchattach] Connected to Official scratch.mit.edu cloud (project_id={pid}, batch-cooldown={delay}s)", flush=True)
