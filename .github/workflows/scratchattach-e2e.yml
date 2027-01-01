@@ -1,0 +1,47 @@
+name: ScratchAttach E2E
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "tools/scratchattach_bridge.py"
+      - "tools/chromium_server.py"
+      - "tools/test_scratchattach_e2e.py"
+      - "tools/render_preview.py"
+      - "dist/ScratchChrome.sb3"
+      - "requirements.txt"
+      - "src/**"
+      - ".github/workflows/scratchattach-e2e.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scratchattach-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Install Chromium for Playwright
+        run: python -m playwright install --with-deps chromium
+
+      - name: Compile Python sources
+        run: python -m compileall -q tools src
+
+      - name: Run ScratchAttach end-to-end gates
+        run: python tools/test_scratchattach_e2e.py
