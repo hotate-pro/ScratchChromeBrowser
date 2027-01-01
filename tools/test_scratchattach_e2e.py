@@ -160,6 +160,22 @@ def main() -> int:
         )
         print("[Gate 5.1b] Startup PING re-announcement (3 -> 2): PASS")
 
+        # Simulate scratchattach's CloudEvents on_reconnect notification and verify
+        # the bridge sends another fresh PING transition without blocking the reader.
+        ping_count_before_reconnect = len(startup_ping)
+        bridge._handle_var_update("_CLOUD_RECONNECTED", "")
+        reconnect_deadline = time.monotonic() + 3.0
+        while time.monotonic() < reconnect_deadline:
+            current_ping = [value for name, value in cloud.set_history if name == "PING"]
+            if len(current_ping) >= ping_count_before_reconnect + 2:
+                break
+            time.sleep(0.05)
+        current_ping = [value for name, value in cloud.set_history if name == "PING"]
+        assert current_ping[ping_count_before_reconnect:ping_count_before_reconnect + 2] == ["3", "2"], (
+            f"CloudEvents reconnect must force PING=3 -> PING=2, got {current_ping}"
+        )
+        print("[Gate 5.1c] CloudEvents reconnect PING re-announcement: PASS")
+
         # Gate 5.2: Multi-packet REQ (> 95 chars -> 2 chunks, each <= 241 digits!)
         long_url = f"http://127.0.0.1:{http_port}/corp-demo?ref=" + ("scratchattach_256_" * 4)
         long_cmd = f"NAV:{long_url}"
