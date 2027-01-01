@@ -1,6 +1,18 @@
 name: ScratchAttach E2E
 
 on:
+  push:
+    branches:
+      - "fix/**"
+    paths:
+      - "tools/scratchattach_bridge.py"
+      - "tools/chromium_server.py"
+      - "tools/test_scratchattach_e2e.py"
+      - "tools/render_preview.py"
+      - "dist/ScratchChrome.sb3"
+      - "requirements.txt"
+      - "src/**"
+      - ".github/workflows/scratchattach-e2e.yml"
   pull_request:
     branches: [main]
     paths:
