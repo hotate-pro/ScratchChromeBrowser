@@ -176,11 +176,45 @@ class ScratchAttachCloudAdapter:
         last_ts = 0
         seen_keys: set[tuple[int, str, str]] = set()
         initialized = False
+        poll_count = 0
+        poll_error_count = 0
+        last_observed: dict[str, tuple[int, str]] = {}
         while not self._stop_logs.is_set():
             try:
                 req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 ScratchChrome/2.0"})
                 with urllib.request.urlopen(req, timeout=6, context=ctx) as resp:
                     entries = json.loads(resp.read(120_000).decode("utf-8", errors="replace"))
+                poll_count += 1
+                if isinstance(entries, list):
+                    latest_by_name: dict[str, tuple[int, str]] = {}
+                    for entry in entries:
+                        observed_ts = int(entry.get("timestamp", 0) or 0)
+                        observed_name = normalize_var_name(entry.get("name", ""))
+                        if observed_name not in ("PING", "SEQ", "ACK"):
+                            continue
+                        observed_value = str(entry.get("value", ""))
+                        previous = latest_by_name.get(observed_name)
+                        if previous is None or observed_ts > previous[0]:
+                            latest_by_name[observed_name] = (observed_ts, observed_value)
+                    for observed_name in ("PING", "SEQ", "ACK"):
+                        observed = latest_by_name.get(observed_name)
+                        if observed is not None and last_observed.get(observed_name) != observed:
+                            print(
+                                f"[scratchattach] HTTP /logs OBS {observed_name}={observed[1]} "
+                                f"ts={observed[0]} entries={len(entries)}",
+                                flush=True,
+                            )
+                            last_observed[observed_name] = observed
+                    if poll_count == 1 or poll_count % 20 == 0:
+                        newest_ts = max(
+                            (int(entry.get("timestamp", 0) or 0) for entry in entries),
+                            default=0,
+                        )
+                        print(
+                            f"[scratchattach] HTTP /logs poll ok count={poll_count} "
+                            f"entries={len(entries)} newest_ts={newest_ts}",
+                            flush=True,
+                        )
                 if isinstance(entries, list) and entries:
                     if not initialized:
                         max_ts = max(int(e.get("timestamp", 0) or 0) for e in entries)
@@ -239,8 +273,14 @@ class ScratchAttachCloudAdapter:
                             seen_keys = {k for k in seen_keys if k[0] >= last_ts - 5000}
                 elif not initialized:
                     initialized = True
-            except Exception:
-                pass
+            except Exception as exc:
+                poll_error_count += 1
+                if poll_error_count == 1 or poll_error_count % 20 == 0:
+                    print(
+                        f"[scratchattach] HTTP /logs poll error #{poll_error_count}: "
+                        f"{type(exc).__name__}: {str(exc)[:180]}",
+                        flush=True,
+                    )
             self._stop_logs.wait(timeout=0.75)
 
     def on_set(self, callback: Callable[[str, str], None]) -> None:
