@@ -1869,6 +1869,9 @@ class ScratchAttachBridge:
         self._rx_lock = threading.Lock()
         self._pool_lock = threading.Lock()
         self._reconnect_lock = threading.Lock()
+        self._event_reconnect_lock = threading.Lock()
+        self._event_reconnect_guard = threading.Lock()
+        self._last_event_reconnect_at = 0.0
         self._active_v8 = render_mode in ("dl", "fb")
         self._v8_last_used = 0.0
         self._stop_event = threading.Event()
@@ -2006,17 +2009,39 @@ class ScratchAttachBridge:
         if push_initial and self.render_mode in ("dl", "fb"):
             self.push_current_view()
 
+    def _schedule_event_reconnect_announcement(self) -> None:
+        """Debounce CloudEvents reconnect notifications and re-wake the Scratch project."""
+        now = time.monotonic()
+        with self._event_reconnect_guard:
+            if now - self._last_event_reconnect_at < PING_REANNOUNCE_INTERVAL:
+                return
+            self._last_event_reconnect_at = now
+            if not self._event_reconnect_lock.acquire(blocking=False):
+                return
+
+        def worker() -> None:
+            try:
+                # Let scratchattach finish its source_stream reconnect before writing.
+                if self._stop_event.wait(timeout=0.5):
+                    return
+                try:
+                    self._announce_ping("event stream reconnect")
+                except Exception as exc:
+                    print(f"[scratchattach] PING announce after event reconnect failed ({exc}).", flush=True)
+                    self._reconnect_cloud(str(exc))
+            finally:
+                self._event_reconnect_lock.release()
+
+        threading.Thread(target=worker, name="scratchchrome-cloud-reannounce", daemon=True).start()
+
     def _handle_var_update(self, name: str, value: str) -> None:
         clean = normalize_var_name(name)
         sval = str(value).strip()
         with self._rx_lock:
             if clean == "_CLOUD_RECONNECTED":
-                # Do not block scratchattach's event-reader thread while writing.
-                threading.Thread(
-                    target=self._announce_ping,
-                    args=("event stream reconnect",),
-                    daemon=True,
-                ).start()
+                # Do not block scratchattach's event-reader thread or spawn an
+                # unbounded number of PING writers during repeated disconnects.
+                self._schedule_event_reconnect_announcement()
             elif clean == "ACK":
                 try:
                     self._ack_val = int(float(sval))
