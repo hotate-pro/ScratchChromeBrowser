@@ -229,6 +229,11 @@ class ScratchAttachCloudAdapter:
                             if ev_ts > last_ts:
                                 last_ts = ev_ts
                             if ev_name in ("REQ", "REQ_SEQ", "ACK") and self._callback:
+                                if ev_name == "ACK":
+                                    print(
+                                        f"[scratchattach] HTTP /logs RX ACK={ev_val} ts={ev_ts}",
+                                        flush=True,
+                                    )
                                 self._callback(ev_name, ev_val)
                         if len(seen_keys) > 200:
                             seen_keys = {k for k in seen_keys if k[0] >= last_ts - 5000}
@@ -247,6 +252,8 @@ class ScratchAttachCloudAdapter:
         def on_set(activity: Any) -> None:
             var_name = normalize_var_name(getattr(activity, "var", ""))
             val = str(getattr(activity, "value", ""))
+            if var_name in ("ACK", "REQ", "REQ_SEQ"):
+                print(f"[scratchattach] CloudEvents RX {var_name}={val[:80]}", flush=True)
             if self._callback:
                 self._callback(var_name, val)
 
@@ -2059,9 +2066,10 @@ class ScratchAttachBridge:
             elif clean == "ACK":
                 try:
                     self._ack_val = int(float(sval))
+                    print(f"[scratchattach] ACK accepted by bridge: {self._ack_val}", flush=True)
                     self._ack_event.set()
                 except ValueError:
-                    pass
+                    print(f"[scratchattach] ACK ignored (non-numeric): {sval[:80]!r}", flush=True)
             elif clean == "REQ":
                 self.reasm.push_req(sval)
             elif clean == "REQ_SEQ":
@@ -2097,6 +2105,13 @@ class ScratchAttachBridge:
                 max_attempts = 3 if bidx < total_bursts else 1
                 for attempt in range(max_attempts):
                     self._ack_event.clear()
+                    if bidx == 1 and attempt == 0:
+                        cloud_type = type(getattr(self.transport, "cloud", self.transport)).__name__
+                        print(
+                            f"[scratchattach] TX first burst seq={seq} transport={cloud_type} "
+                            f"fields={','.join(batch.keys())}",
+                            flush=True,
+                        )
                     if hasattr(self.transport, "set_vars_batch"):
                         try:
                             self.transport.set_vars_batch(batch, force=(attempt > 0))
