@@ -35,6 +35,7 @@ from render_preview import OUT_DIR, VisualScratchVM
 from scratchattach_bridge import (
     ScratchAttachBridge,
     ScratchAttachCloudAdapter,
+    find_pending_startup_request,
     normalize_var_name,
     validate_cloud_value,
 )
@@ -101,6 +102,40 @@ class StrictScratch256Cloud:
 
 
 def main() -> int:
+    # Gate 5.0: Startup catch-up must use wall-clock age, not merely distance
+    # from the newest entry in a potentially stale cloud log.
+    now_ms = 1_800_000_000_000
+    req_ts = now_ms - 5_000
+    seq_ts = now_ms - 4_000
+    fresh_pair = [
+        {"timestamp": req_ts, "name": "☁ REQ", "value": "NAV:https://example.com"},
+        {"timestamp": seq_ts, "name": "☁ REQ_SEQ", "value": "812"},
+    ]
+    assert find_pending_startup_request(fresh_pair, now_ms) == (
+        (req_ts, "NAV:https://example.com"),
+        (seq_ts, "812"),
+    )
+
+    stale_ts = now_ms - 33 * 60 * 60 * 1000
+    stale_pair = [
+        {"timestamp": stale_ts, "name": "☁ REQ", "value": "NAV:https://old.example"},
+        {"timestamp": stale_ts + 1_000, "name": "☁ REQ_SEQ", "value": "811"},
+        {"timestamp": stale_ts + 2_000, "name": "☁ PING", "value": "2"},
+    ]
+    assert find_pending_startup_request(stale_pair, now_ms) is None
+
+    already_replied = fresh_pair + [
+        {"timestamp": now_ms - 3_000, "name": "☁ ACK", "value": "812"},
+    ]
+    assert find_pending_startup_request(already_replied, now_ms) is None
+
+    expired_boundary = [
+        {"timestamp": now_ms - 30_001, "name": "☁ REQ", "value": "NAV:https://expired.example"},
+        {"timestamp": now_ms - 30_000, "name": "☁ REQ_SEQ", "value": "813"},
+    ]
+    assert find_pending_startup_request(expired_boundary, now_ms) is None
+    print("[Gate 5.0] Startup catch-up wall-clock age guard: PASS")
+
     # Gate 5.1: Verify real scratchattach import & adapter validation
     import scratchattach as sa
 
