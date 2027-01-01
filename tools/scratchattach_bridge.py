@@ -65,6 +65,8 @@ CHUNK_PAYLOAD_DIGITS = 255  # '1' guard + 255 payload = 256 digits (100% of Scra
 BURST_PAYLOAD_DIGITS = CHUNK_PAYLOAD_DIGITS * len(DATA_CHANNELS)  # 1,275 digits/burst
 PING_REANNOUNCE_INTERVAL = 30.0
 PING_TOGGLE_DELAY = 0.15
+STARTUP_CATCHUP_MAX_AGE_MS = 30_000
+STARTUP_CATCHUP_FUTURE_SKEW_MS = 5_000
 
 
 def validate_cloud_value(name: str, value: Any) -> str:
@@ -78,6 +80,41 @@ def validate_cloud_value(name: str, value: Any) -> str:
 
 def normalize_var_name(name: str) -> str:
     return str(name).removeprefix("☁ ").strip()
+
+
+def find_pending_startup_request(
+    entries: list[dict[str, Any]],
+    now_ms: int,
+    max_age_ms: int = STARTUP_CATCHUP_MAX_AGE_MS,
+) -> tuple[tuple[int, str], tuple[int, str]] | None:
+    """Return a pending REQ/REQ_SEQ pair only when both events are recent in wall-clock time."""
+    latest_reply_ts = max(
+        (
+            int(entry.get("timestamp", 0) or 0)
+            for entry in entries
+            if normalize_var_name(entry.get("name", "")) in ("SEQ", "ACK")
+        ),
+        default=0,
+    )
+    latest_req_seq: tuple[int, str] | None = None
+    latest_req: tuple[int, str] | None = None
+    for entry in sorted(entries, key=lambda item: int(item.get("timestamp", 0) or 0), reverse=True):
+        event_ts = int(entry.get("timestamp", 0) or 0)
+        age_ms = now_ms - event_ts
+        if age_ms < -STARTUP_CATCHUP_FUTURE_SKEW_MS or age_ms > max_age_ms:
+            continue
+        if event_ts <= latest_reply_ts:
+            continue
+        event_name = normalize_var_name(entry.get("name", ""))
+        if event_name == "REQ_SEQ" and latest_req_seq is None:
+            latest_req_seq = (event_ts, str(entry.get("value", "")))
+        elif event_name == "REQ" and latest_req is None and latest_req_seq is not None and event_ts <= latest_req_seq[0]:
+            latest_req = (event_ts, str(entry.get("value", "")))
+        if latest_req is not None and latest_req_seq is not None:
+            break
+    if latest_req is None or latest_req_seq is None:
+        return None
+    return latest_req, latest_req_seq
 
 
 def load_dotenv(path: pathlib.Path) -> None:
@@ -277,29 +314,22 @@ class ScratchAttachCloudAdapter:
                             ev_name = normalize_var_name(e.get("name", ""))
                             ev_val = str(e.get("value", ""))
                             seen_keys.add((ev_ts, ev_name, ev_val))
-                        # Startup catch-up: if a recent (<=30s) REQ+REQ_SEQ pair is newer than
-                        # the latest SEQ/ACK reply, replay it immediately so waiting Scratch tabs wake up!
-                        latest_reply_ts = max(
-                            (int(e.get("timestamp", 0) or 0) for e in entries if normalize_var_name(e.get("name", "")) in ("SEQ", "ACK")),
-                            default=0,
-                        )
-                        latest_req_seq = None
-                        latest_req = None
-                        for e in sorted(entries, key=lambda x: int(x.get("timestamp", 0) or 0), reverse=True):
-                            ev_ts = int(e.get("timestamp", 0) or 0)
-                            if max_ts - ev_ts > 30_000 or ev_ts <= latest_reply_ts:
-                                continue
-                            ev_name = normalize_var_name(e.get("name", ""))
-                            if ev_name == "REQ_SEQ" and latest_req_seq is None:
-                                latest_req_seq = (ev_ts, str(e.get("value", "")))
-                            elif ev_name == "REQ" and latest_req is None and latest_req_seq is not None and ev_ts <= latest_req_seq[0]:
-                                latest_req = (ev_ts, str(e.get("value", "")))
-                            if latest_req is not None and latest_req_seq is not None:
-                                break
-                        if latest_req is not None and latest_req_seq is not None and self._callback:
-                            print(f"[scratchattach] Startup catch-up: replaying pending REQ_SEQ={latest_req_seq[1]}", flush=True)
+                        # Startup catch-up must use wall-clock age, not age relative to
+                        # the newest log entry (which may itself be days old).
+                        now_ms = int(time.time() * 1000)
+                        latest_cloud_age_ms = now_ms - max_ts
+                        pending_request = find_pending_startup_request(entries, now_ms)
+                        if pending_request is not None and self._callback:
+                            latest_req, latest_req_seq = pending_request
+                            print(f"[scratchattach] Startup catch-up: replaying recent REQ_SEQ={latest_req_seq[1]}", flush=True)
                             self._callback("REQ", latest_req[1])
                             self._callback("REQ_SEQ", latest_req_seq[1])
+                        elif latest_cloud_age_ms > STARTUP_CATCHUP_MAX_AGE_MS:
+                            print(
+                                f"[scratchattach] Startup catch-up skipped stale cloud history "
+                                f"(newest age={latest_cloud_age_ms}ms; limit={STARTUP_CATCHUP_MAX_AGE_MS}ms).",
+                                flush=True,
+                            )
                     else:
                         new_items: list[tuple[int, str, str]] = []
                         for e in entries:
