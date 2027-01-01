@@ -1,0 +1,1 @@
+import sys,time; subprocess = __import__("subprocess"); p = subprocess.Popen([sys.executable, "tools/chromium_server.py"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1); time.sleep(30); output = p.stdout.read(); print("=== OUTPUT ==="); print(output); print("=== END ==="); p.terminate()
