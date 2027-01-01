@@ -491,6 +491,37 @@ def ensure_scratch_cloud_vars_registered(cloud: Any, project_id: str, verify_log
         return False
 
 
+def verify_official_scratch_session(session: Any, expected_username: str = "") -> str:
+    """Verify the session cookie against Scratch before opening the cloud websocket."""
+    token_username = str(getattr(session, "username", "") or "").strip()
+    expected = str(expected_username or "").strip()
+    if not token_username:
+        raise RuntimeError("Scratch session token did not contain an account username.")
+    if expected and token_username.casefold() != expected.casefold():
+        raise RuntimeError("SCRATCH_USERNAME does not match the account encoded in SCRATCH_SESSION_ID.")
+
+    try:
+        verified = session.update()
+    except Exception as exc:
+        raise RuntimeError(f"Scratch session validation request failed: {type(exc).__name__}: {str(exc)[:160]}") from exc
+    if verified == "429":
+        raise RuntimeError("Scratch session validation was rate-limited (HTTP 429); refusing an unverified cloud login.")
+    if verified is not True:
+        raise RuntimeError("Scratch rejected or could not validate SCRATCH_SESSION_ID.")
+
+    actual_username = str(getattr(session, "username", "") or "").strip()
+    if not actual_username:
+        raise RuntimeError("Scratch session validation returned no account username.")
+    if expected and actual_username.casefold() != expected.casefold():
+        raise RuntimeError("Authenticated Scratch account does not match SCRATCH_USERNAME.")
+    if bool(getattr(session, "banned", False)):
+        raise RuntimeError("The authenticated Scratch account is banned and cannot be used for cloud writes.")
+    if bool(getattr(session, "new_scratcher", False)):
+        raise RuntimeError("The authenticated Scratch account is still a New Scratcher and cannot use cloud variables.")
+
+    return actual_username
+
+
 def connect_scratchattach_cloud(
     platform: str,
     project_id: str,
@@ -534,6 +565,12 @@ def connect_scratchattach_cloud(
                 password = getpass.getpass("Scratch パスワード (入力非表示): ")
                 session = sa.login(username, password)
 
+        verified_username = verify_official_scratch_session(session, expected_username=username)
+        print(
+            f"[scratchattach] Official Scratch session verified (account={verified_username}, "
+            f"Scratcher={not bool(getattr(session, 'new_scratcher', False))}, banned=False).",
+            flush=True,
+        )
         cloud = session.connect_cloud(pid)
         registration_verified = ensure_scratch_cloud_vars_registered(cloud, pid, verify_logs=True)
         if not registration_verified:
