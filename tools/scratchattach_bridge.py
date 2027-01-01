@@ -406,7 +406,16 @@ def connect_scratchattach_cloud(
                 session = sa.login(username, password)
 
         cloud = session.connect_cloud(pid)
-        ensure_scratch_cloud_vars_registered(cloud, pid, verify_logs=True)
+        registration_verified = ensure_scratch_cloud_vars_registered(cloud, pid, verify_logs=True)
+        if not registration_verified:
+            try:
+                cloud.disconnect()
+            except Exception:
+                pass
+            raise RuntimeError(
+                "Scratch cloud variables could not be verified after registration/rebind; "
+                "the supervisor will retry instead of reporting a false connected state."
+            )
         delay = 0.20 if var_delay is None else var_delay
         print(f"[scratchattach] Connected to Official scratch.mit.edu cloud (project_id={pid}, batch-cooldown={delay}s)", flush=True)
         return ScratchAttachCloudAdapter(cloud, var_delay=delay, project_id=pid, is_official_scratch=True)
