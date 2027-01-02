@@ -59,6 +59,7 @@ def build_gfx_engine(sp: TargetBuilder) -> None:
     st.add_list("FB_LX2", [])
     st.add_list("FB_LY2", [])
     st.add_list("FB_LHREF", [])
+    st.add_list("DP_PAL", [])
 
     for v in (
         # gfx_hex_val / gfx_hex2
@@ -85,9 +86,10 @@ def build_gfx_engine(sp: TargetBuilder) -> None:
         # gfx_draw_text locals & outputs
         "DT_STR", "DT_LEN", "DT_I", "DT_CH", "DT_X", "DT_Y", "DT_SZ", "DT_LH",
         "DT_MAXW", "DT_LINES", "DT_CLIP", "GFX_LAST_Y",
-        # gfx_draw_data_px locals
+        # gfx_draw_data_px / data:image/rle locals
         "DP_STR", "DP_LEN", "DP_I", "DP_CH", "DP_TOK", "DP_CW", "DP_CHH",
         "DP_PW", "DP_PH", "DP_PX", "DP_PY", "DP_Y", "DP_RUN", "DP_PREV",
+        "DP_RCNT", "DP_RIDX", "DP_PAL_N",
         # gfx_draw_image locals
         "DI_STR", "DI_CY",
         # gfx_replay_canvas locals
@@ -629,7 +631,7 @@ def build_gfx_engine(sp: TargetBuilder) -> None:
                             ),
                             sp.switch_costume("g_unknown"),
                             sp.switch_costume(sp.join("g_", sp.var("DT_CH"))),
-                            sp.set_size(sp.mul(sp.div(sp.var("DT_SZ"), 12), 100)),
+                            sp.set_size(sp.mul(sp.div(sp.var("DT_SZ"), 18), 100)),
                             sp.pen_stamp(),
                         ]),
                     ], [
@@ -639,7 +641,7 @@ def build_gfx_engine(sp: TargetBuilder) -> None:
                         ),
                         sp.switch_costume("g_unknown"),
                         sp.switch_costume(sp.join("g_", sp.var("DT_CH"))),
-                        sp.set_size(sp.mul(sp.div(sp.var("DT_SZ"), 12), 100)),
+                        sp.set_size(sp.mul(sp.div(sp.var("DT_SZ"), 18), 100)),
                         sp.pen_stamp(),
                     ]),
                 ]),
@@ -656,6 +658,87 @@ def build_gfx_engine(sp: TargetBuilder) -> None:
     sp.fill_proc("gfx_draw_data_px", [
         sp.set_var("DP_STR", sp.arg("src")),
         sp.set_var("DP_LEN", sp.length(sp.var("DP_STR"))),
+        # Fast HD RLE branch: data:image/rle,WxH;#rgb,#rgb,...;LENxIDX,LENxIDX,...
+        sp.if_(sp.contains(sp.var("DP_STR"), "data:image/rle,"), [
+            sp.set_var("DP_I", 16),
+            sp.set_var("DP_TOK", ""),
+            sp.repeat_until(sp.lor(sp.gt(sp.var("DP_I"), sp.var("DP_LEN")), sp.eq(sp.letter_of(sp.var("DP_I"), sp.var("DP_STR")), "x")), [
+                sp.set_var("DP_TOK", sp.join(sp.var("DP_TOK"), sp.letter_of(sp.var("DP_I"), sp.var("DP_STR")))),
+                sp.change_var("DP_I", 1),
+            ]),
+            sp.set_var("DP_CW", sp.add(sp.var("DP_TOK"), 0)),
+            sp.change_var("DP_I", 1),
+            sp.set_var("DP_TOK", ""),
+            sp.repeat_until(sp.lor(sp.gt(sp.var("DP_I"), sp.var("DP_LEN")), sp.eq(sp.letter_of(sp.var("DP_I"), sp.var("DP_STR")), ";")), [
+                sp.set_var("DP_TOK", sp.join(sp.var("DP_TOK"), sp.letter_of(sp.var("DP_I"), sp.var("DP_STR")))),
+                sp.change_var("DP_I", 1),
+            ]),
+            sp.set_var("DP_CHH", sp.add(sp.var("DP_TOK"), 0)),
+            sp.change_var("DP_I", 1),
+            sp.if_(sp.lor(sp.lt(sp.var("DP_CW"), 1), sp.lt(sp.var("DP_CHH"), 1)), [sp.stop_this_script()]),
+            # Parse palette into DP_PAL (24-bit ints) until ';'
+            sp.list_delete_all("DP_PAL"),
+            sp.set_var("DP_TOK", ""),
+            sp.repeat_until(sp.gt(sp.var("DP_I"), sp.var("DP_LEN")), [
+                sp.set_var("DP_CH", sp.letter_of(sp.var("DP_I"), sp.var("DP_STR"))),
+                sp.if_else(sp.lor(sp.eq(sp.var("DP_CH"), ","), sp.eq(sp.var("DP_CH"), ";")), [
+                    sp.if_(sp.gt(sp.length(sp.var("DP_TOK")), 0), [
+                        sp.call_proc("gfx_color_parse", [sp.var("DP_TOK")]),
+                        sp.list_add("DP_PAL", sp.var("GCOL_NUM")),
+                        sp.set_var("DP_TOK", ""),
+                    ]),
+                    sp.change_var("DP_I", 1),
+                    sp.if_(sp.eq(sp.var("DP_CH"), ";"), [
+                        sp.set_var("DP_PREV", sp.var("DP_I")),
+                        sp.set_var("DP_I", sp.add(sp.var("DP_LEN"), 2)),
+                    ]),
+                ], [
+                    sp.set_var("DP_TOK", sp.join(sp.var("DP_TOK"), sp.var("DP_CH"))),
+                    sp.change_var("DP_I", 1),
+                ]),
+            ]),
+            sp.set_var("DP_I", sp.var("DP_PREV")),
+            sp.set_var("DP_PW", sp.div(sp.arg("w"), sp.var("DP_CW"))),
+            sp.set_var("DP_PH", sp.div(sp.arg("h"), sp.var("DP_CHH"))),
+            sp.set_var("DP_PX", 0),
+            sp.set_var("DP_PY", 0),
+            sp.set_var("DP_TOK", ""),
+            sp.set_var("DP_RCNT", 0),
+            sp.pen_up(),
+            sp.pen_size(sp.add(sp.var("DP_PH"), 0.8)),
+            sp.repeat_until(sp.lor(sp.gt(sp.var("DP_I"), sp.add(sp.var("DP_LEN"), 1)), sp.lnot(sp.lt(sp.var("DP_PY"), sp.var("DP_CHH")))), [
+                sp.set_var("DP_CH", sp.letter_of(sp.var("DP_I"), sp.var("DP_STR"))),
+                sp.if_else(sp.eq(sp.var("DP_CH"), "x"), [
+                    sp.set_var("DP_RCNT", sp.add(sp.var("DP_TOK"), 0)),
+                    sp.set_var("DP_TOK", ""),
+                ], [
+                    sp.if_else(sp.lor(sp.eq(sp.var("DP_CH"), ","), sp.gt(sp.var("DP_I"), sp.var("DP_LEN"))), [
+                        sp.if_(sp.land(sp.gt(sp.var("DP_RCNT"), 0), sp.gt(sp.length(sp.var("DP_TOK")), 0)), [
+                            sp.set_var("DP_RIDX", sp.add(sp.var("DP_TOK"), 0)),
+                            sp.set_var("DP_Y", sp.sub(sp.arg("y"), sp.mul(sp.add(sp.var("DP_PY"), 0.5), sp.var("DP_PH")))),
+                            sp.if_(sp.land(sp.lt(sp.var("DP_Y"), sp.var("VP_TOP")), sp.gt(sp.var("DP_Y"), sp.var("VP_BOT"))), [
+                                sp.pen_color(sp.item_of("DP_PAL", sp.var("DP_RIDX"))),
+                                sp.goto_xy(sp.add(sp.arg("x"), sp.mul(sp.var("DP_PX"), sp.var("DP_PW"))), sp.var("DP_Y")),
+                                sp.pen_down(),
+                                sp.goto_xy(sp.add(sp.arg("x"), sp.mul(sp.add(sp.var("DP_PX"), sp.var("DP_RCNT")), sp.var("DP_PW"))), sp.var("DP_Y")),
+                                sp.pen_up(),
+                            ]),
+                            sp.change_var("DP_PX", sp.var("DP_RCNT")),
+                            sp.if_(sp.lnot(sp.lt(sp.var("DP_PX"), sp.var("DP_CW"))), [
+                                sp.set_var("DP_PX", 0),
+                                sp.change_var("DP_PY", 1),
+                            ]),
+                        ]),
+                        sp.set_var("DP_TOK", ""),
+                        sp.set_var("DP_RCNT", 0),
+                    ], [
+                        sp.set_var("DP_TOK", sp.join(sp.var("DP_TOK"), sp.var("DP_CH"))),
+                    ]),
+                ]),
+                sp.change_var("DP_I", 1),
+            ]),
+            sp.stop_this_script(),
+        ]),
         sp.set_var("DP_I", 15),
         sp.set_var("DP_TOK", ""),
         sp.repeat_until(sp.lor(sp.gt(sp.var("DP_I"), sp.var("DP_LEN")), sp.eq(sp.letter_of(sp.var("DP_I"), sp.var("DP_STR")), "x")), [
@@ -729,7 +812,7 @@ def build_gfx_engine(sp: TargetBuilder) -> None:
 
     sp.fill_proc("gfx_draw_image", [
         sp.set_var("DI_STR", sp.arg("src")),
-        sp.if_(sp.contains(sp.var("DI_STR"), "data:image/px,"), [
+        sp.if_(sp.lor(sp.contains(sp.var("DI_STR"), "data:image/px,"), sp.contains(sp.var("DI_STR"), "data:image/rle,")), [
             sp.call_proc("gfx_draw_data_px", [sp.var("DI_STR"), sp.arg("x"), sp.arg("y"), sp.arg("w"), sp.arg("h")]),
             sp.stop_this_script(),
         ]),

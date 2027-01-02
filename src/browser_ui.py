@@ -25,19 +25,19 @@ def build_browser_ui(sp: TargetBuilder) -> None:
     # Navigation history
     st.add_list("HIST_URLS", ["chrome://newtab"])
 
-    # Bookmarks bar
+    # Bookmarks bar (synced with Firebase Cloud Firestore when connected)
     st.add_list("BM_URLS", [
         "chrome://newtab",
+        "https://www.yahoo.co.jp/",
+        "https://www.google.com/",
         "https://formslab.scratch.jp",
-        "https://corp.scratch.jp",
-        "https://gallery.scratch.jp",
         "https://jslab.scratch.jp",
         "https://css3.scratch.jp",
         "chrome://paste",
-        "chrome://mhtml",
+        "chrome://settings",
     ])
     st.add_list("BM_TITLES", [
-        "ホーム", "フォーム", "企業HP", "画像", "JSラボ", "CSS3", "HTML貼付", "MHTML",
+        "ホーム", "Yahoo!", "Google", "フォーム", "JSラボ", "CSS3", "HTML貼付", "設定",
     ])
 
     # Exact 10 Cloud variables (Official scratch.mit.edu max cap = 10, max 256 digits each)
@@ -85,7 +85,12 @@ def build_browser_ui(sp: TargetBuilder) -> None:
         "RENDER_MODE", "FB_MOD_STR", "FB_MOD_P", "FB_MOD_L", "FB_MOD_C",
         "ACT_NI", "ACT_TYPE",
         "SB_DRAG", "SB_PCT", "SB_TRACK_TOP", "SB_TRACK_H", "SB_POS_PCT",
-        "NAV_RAW", "NAV_NORM", "SRCH_I", "SRCH_HITS", "SRCH_Q", "SRCH_M", "SRCH_TMP",
+        "NAV_RAW", "NAV_NORM", "NAV_IS_URL", "NAV_URL_OUT",
+        "SEARCH_ENGINE",
+        "CLD_LOADING", "CLD_LOAD_T", "CLD_LOAD_ANIM", "CLD_LOAD_MSG", "CLD_LOAD_LAST",
+        "CLD_HELLO_T", "CLD_HELLO_N",
+        "BM_DEL_I", "BM_SYNC_P", "BM_SYNC_L", "BM_SYNC_T", "BM_SYNC_U", "BM_SYNC_MODE",
+        "SRCH_I", "SRCH_HITS", "SRCH_Q", "SRCH_M", "SRCH_TMP",
         "CUSTOM_HTML", "RAW_TRIM", "RAW_I", "RAW_L",
         "FS_P", "FS_L", "FS_URL", "FS_ID", "FS_VAL", "FS_NI",
         "FRM_NI", "FRM_CUR", "FRM_ROOT", "FRM_QS", "FRM_ACT", "FRM_NM", "FRM_V",
@@ -121,6 +126,7 @@ def build_browser_ui(sp: TargetBuilder) -> None:
         ("browser_close_tab", ["idx"]),
         ("browser_switch_tab", ["idx"]),
         ("browser_draw_chrome", []),
+        ("browser_draw_loading_bar", []),
         ("browser_draw_devtools", []),
         ("browser_redraw", []),
         ("browser_handle_click", ["mx", "my"]),
@@ -161,20 +167,22 @@ def build_browser_ui(sp: TargetBuilder) -> None:
         ]),
     ])
 
-    # browser_build_internal(url) -> LOAD_HTML (smart offline search & external-site guide)
+    # browser_build_internal(url) -> LOAD_HTML (Settings, Firebase Bookmarks, History, MHTML, Offline Guide)
     sp.fill_proc("browser_build_internal", [
         sp.set_var("LOAD_HTML", "<html><head><title>404</title></head><body><h1>ページが見つかりません</h1><p>URLを確認してください。</p><a href=\"chrome://newtab\">新しいタブへ戻る</a></body></html>"),
         sp.if_(sp.eq(sp.arg("url"), "chrome://bookmarks"), [
-            sp.set_var("LOAD_HTML", "<html><head><title>ブックマーク</title></head><body><h1>★ ブックマーク一覧</h1>"),
+            sp.set_var("LOAD_HTML", "<html><head><title>ブックマーク</title><style>body{background:#f8fbff;color:#202124;padding:8px;}h1{font-size:16px;color:#0b57d0;margin:4px 0;}.bar{display:flex;gap:6px;margin:6px 0;}.item{background:#ffffff;border:1px solid #d8e0ed;border-radius:8px;padding:6px;margin:4px 0;}</style></head><body><h1>★ ブックマーク管理 (Firebase同期)</h1><div class=\"bar\"><button onclick=\"bm_add_prompt\">★ URLを追加</button><button onclick=\"bm_sync\">🔄 Firebase同期</button><a href=\"chrome://settings\">⚙ 設定へ</a></div>"),
             sp.set_var("BM_I", 1),
             sp.repeat(sp.list_len("BM_URLS"), [
                 sp.set_var("LOAD_HTML", sp.join_all(
                     sp.var("LOAD_HTML"),
-                    "<div><a href=\"",
+                    "<div class=\"item\"><a href=\"",
                     sp.item_of("BM_URLS", sp.var("BM_I")),
                     "\">",
                     sp.item_of("BM_TITLES", sp.var("BM_I")),
-                    "</a></div>",
+                    "</a> <button onclick=\"bm_del:",
+                    sp.var("BM_I"),
+                    "\">🗑 削除</button></div>",
                 )),
                 sp.change_var("BM_I", 1),
             ]),
@@ -199,56 +207,32 @@ def build_browser_ui(sp: TargetBuilder) -> None:
             sp.stop_this_script(),
         ]),
         sp.if_(sp.eq(sp.arg("url"), "chrome://settings"), [
-            sp.set_var("LOAD_HTML", "<html><head><title>設定</title></head><body><h1>⚙ ScratchChrome 設定</h1><p>バージョン: 2.0 (Official Scratch 3.0)</p><p>エンジン: HTML5 + CSS3 + ES2024+ JS + Real Chromium + scratchattach</p><a href=\"chrome://mhtml\">MHTML読込</a><a href=\"chrome://bookmarks\">ブックマーク</a><a href=\"chrome://history\">閲覧履歴</a></body></html>"),
+            sp.if_else(sp.eq(sp.var("SEARCH_ENGINE"), "yahoo"), [
+                sp.set_var("SRCH_TMP", "<div style=\"background:#ffffff;border:1px solid #d8e0ed;border-radius:8px;padding:7px;margin:5px 0;\"><h2>🔍 既定の検索エンジン</h2><p>現在: <b>Yahoo! JAPAN 検索</b> (search.yahoo.co.jp)</p><button onclick=\"set_engine:google\">Google 検索 に切替</button><button onclick=\"set_engine:yahoo\">✓ Yahoo! JAPAN (選択中)</button></div>"),
+            ], [
+                sp.set_var("SRCH_TMP", "<div style=\"background:#ffffff;border:1px solid #d8e0ed;border-radius:8px;padding:7px;margin:5px 0;\"><h2>🔍 既定の検索エンジン</h2><p>現在: <b>Google 検索</b> (google.com/search)</p><button onclick=\"set_engine:google\">✓ Google 検索 (選択中)</button><button onclick=\"set_engine:yahoo\">Yahoo! JAPAN に切替</button></div>"),
+            ]),
+            sp.set_var("LOAD_HTML", sp.join_all(
+                "<html><head><title>設定</title><style>body{background:#f5f7fb;color:#202124;padding:8px;}h1{font-size:16px;color:#0b57d0;margin:4px 0;}h2{font-size:12px;color:#1f2430;margin:3px 0;}.card{background:#ffffff;border:1px solid #d8e0ed;border-radius:8px;padding:7px;margin:5px 0;}</style></head><body><h1>⚙ ScratchChrome 4.0 設定</h1>",
+                sp.var("SRCH_TMP"),
+                "<div class=\"card\"><h2>🎨 表示・ブックマーク・システム</h2><button onclick=\"toggle_theme\">☀ テーマ切替 (ライト/ダーク)</button><button onclick=\"bm_sync\">🔄 Firebaseブックマーク同期</button><p>エンジン: Retina日本語フォント + HD画像 + ES2026 JS + Real Chromium V8</p></div>",
+                "<div class=\"card\"><a href=\"chrome://bookmarks\">★ ブックマーク管理</a> <a href=\"chrome://history\">閲覧履歴</a> <a href=\"chrome://mhtml\">MHTML読込</a> <a href=\"https://jslab.scratch.jp\">⚡ ES2026 JSラボ</a></div></body></html>",
+            )),
             sp.stop_this_script(),
         ]),
         sp.if_(sp.eq(sp.arg("url"), "chrome://mhtml"), [
             sp.set_var("LOAD_HTML", "<html><head><title>MHTML読込</title></head><body><h1>MHTML リスト読込</h1><p>1. mhtml_converter.html で .mhtml / URL を _scratch.txt に変換</p><p>2. 下の「リストを表示」を押し、MHTML_IMPORT を右クリック→インポート</p><p>3. 「リストから描画」を押すとスクロール対応で描画します</p><button onclick=\"mhtml_show\">リストを表示 (インポート用)</button><button onclick=\"mhtml_load\">リストから描画</button><button onclick=\"mhtml_clear\">リストをクリア</button></body></html>"),
             sp.stop_this_script(),
         ]),
-        # Smart offline keyword search across built-in sites + external URL connection guide
+        # Clean offline notice (pseudo built-in search engine removed in v4.0)
         sp.set_var("SRCH_Q", sp.arg("url")),
-        sp.set_var("SRCH_HITS", 0),
-        sp.set_var("SRCH_TMP", ""),
-        sp.set_var("SRCH_I", 1),
-        sp.repeat(sp.list_len("SITE_URLS"), [
-            sp.set_var("SRCH_M", 0),
-            sp.if_(sp.contains(sp.item_of("SITE_TITLES", sp.var("SRCH_I")), sp.var("SRCH_Q")), [sp.set_var("SRCH_M", 1)]),
-            sp.if_(sp.contains(sp.item_of("SITE_URLS", sp.var("SRCH_I")), sp.var("SRCH_Q")), [sp.set_var("SRCH_M", 1)]),
-            sp.if_(sp.contains(sp.item_of("SITE_HTML", sp.var("SRCH_I")), sp.var("SRCH_Q")), [sp.set_var("SRCH_M", 1)]),
-            sp.if_(sp.eq(sp.var("SRCH_M"), 1), [
-                sp.change_var("SRCH_HITS", 1),
-                sp.set_var("SRCH_TMP", sp.join_all(
-                    sp.var("SRCH_TMP"),
-                    "<div style=\"background:#f8fbff;border:1px solid #d8e0ed;border-radius:6px;padding:6px;margin:4px;\"><a href=\"",
-                    sp.item_of("SITE_URLS", sp.var("SRCH_I")),
-                    "\">",
-                    sp.item_of("SITE_TITLES", sp.var("SRCH_I")),
-                    "</a><p>",
-                    sp.item_of("SITE_URLS", sp.var("SRCH_I")),
-                    "</p></div>",
-                )),
-            ]),
-            sp.change_var("SRCH_I", 1),
-        ]),
-        sp.if_else(sp.lor(sp.gt(sp.var("SRCH_HITS"), 0), sp.lnot(sp.lor(sp.contains(sp.var("SRCH_Q"), "."), sp.contains(sp.var("SRCH_Q"), "http")))), [
-            sp.if_(sp.eq(sp.var("SRCH_HITS"), 0), [
-                sp.set_var("SRCH_TMP", "<p>一致する内蔵サイトがありませんでした。おすすめページ：</p><a href=\"chrome://newtab\">新しいタブ</a><a href=\"https://corp.scratch.jp\">企業HPデモ</a><a href=\"https://gallery.scratch.jp\">画像ギャラリー</a><a href=\"https://jslab.scratch.jp\">JSラボ</a>"),
-            ]),
-            sp.set_var("LOAD_HTML", sp.join_all(
-                "<html><head><title>検索: ", sp.var("SRCH_Q"),
-                "</title></head><body><h1>Scratch検索結果: ", sp.var("SRCH_Q"),
-                "</h1><button onclick=\"browser_omni\">🔍 別のキーワード・URLで検索</button>",
-                sp.var("SRCH_TMP"),
-                "<p>本物の外部サイト検索には start_https_bridge.bat (/play) または start_scratchattach.bat を起動してください。</p></body></html>",
-            )),
-        ], [
-            sp.set_var("LOAD_HTML", sp.join_all(
-                "<html><head><title>外部サイト接続待機</title></head><body><h1>🌐 外部サイト接続待機中</h1><p>要求URL: ",
-                sp.var("SRCH_Q"),
-                "</p><p>現在はオフラインモード (PING=0) です。外部の https:// サイトを開くには：</p><p>1. start_https_bridge.bat → http://127.0.0.1:8765/play (推奨・1クリック)</p><p>2. start_scratchattach.bat → /editor を付けない URL (turbowarp.org/ID)</p><p>3. mhtml_converter.html で変換 → MHTML_IMPORT リスト読込</p><button onclick=\"browser_omni\">🔍 URL再入力</button><a href=\"chrome://mhtml\">MHTML読込を開く</a><a href=\"chrome://newtab\">新しいタブへ戻る</a></body></html>",
-            )),
-        ]),
+        sp.set_var("LOAD_HTML", sp.join_all(
+            "<html><head><title>外部サイト接続待機</title></head><body><h1>🌐 外部サイト接続待機中 (PING=0)</h1><p>要求URL: ",
+            sp.var("SRCH_Q"),
+            "</p><p>検索エンジン設定: ",
+            sp.var("SEARCH_ENGINE"),
+            "</p><p>外部サイトや本物のGoogle/Yahoo!検索を開くには、ScratchChromeサーバー接続が必要です。</p><button onclick=\"browser_omni\">🔍 URL・検索語を再入力</button><a href=\"chrome://settings\">⚙ 検索エンジン設定</a><a href=\"chrome://bookmarks\">★ ブックマーク</a><a href=\"chrome://newtab\">新しいタブへ戻る</a></body></html>",
+        )),
     ])
 
     # browser_load_raw_html(html_str) -> renders pasted single-file HTML immediately
@@ -338,14 +322,35 @@ def build_browser_ui(sp: TargetBuilder) -> None:
         ), [
             sp.call_proc("browser_load_url", [sp.var("NAV_NORM"), 1]),
         ], [
-            # External URL / search keyword -> fetch via server if connected
-            sp.call_proc("cloud_send_cmd", [sp.join("NAV:", sp.var("NAV_RAW"))]),
-            sp.if_else(sp.eq(sp.var("☁ PING"), 0), [
-                sp.call_proc("browser_load_url", [sp.var("NAV_NORM"), 1]),
+            # Determine if URL vs search keyword; route keywords to configured real search engine (Google / Yahoo! JAPAN)
+            sp.set_var("NAV_IS_URL", 0),
+            sp.if_(sp.lor(
+                sp.lor(sp.contains(sp.var("NAV_NORM"), "http://"), sp.contains(sp.var("NAV_NORM"), "https://")),
+                sp.lor(sp.contains(sp.var("NAV_NORM"), "chrome://"), sp.eq(sp.join_all(sp.letter_of(1, sp.var("NAV_NORM")), sp.letter_of(2, sp.var("NAV_NORM")), sp.letter_of(3, sp.var("NAV_NORM"))), "js:")),
+            ), [
+                sp.set_var("NAV_IS_URL", 1),
+            ]),
+            sp.if_(sp.land(
+                sp.contains(sp.var("NAV_NORM"), "."),
+                sp.land(sp.lnot(sp.contains(sp.var("NAV_NORM"), " ")), sp.lnot(sp.contains(sp.var("NAV_NORM"), "　"))),
+            ), [
+                sp.set_var("NAV_IS_URL", 1),
+            ]),
+            sp.if_else(sp.eq(sp.var("NAV_IS_URL"), 1), [
+                sp.set_var("NAV_URL_OUT", sp.var("NAV_NORM")),
             ], [
+                sp.if_else(sp.eq(sp.var("SEARCH_ENGINE"), "yahoo"), [
+                    sp.set_var("NAV_URL_OUT", sp.join("https://search.yahoo.co.jp/search?p=", sp.var("NAV_RAW"))),
+                ], [
+                    sp.set_var("NAV_URL_OUT", sp.join("https://www.google.com/search?hl=ja&q=", sp.var("NAV_RAW"))),
+                ]),
+            ]),
+            sp.if_else(sp.eq(sp.var("☁ PING"), 0), [
+                sp.call_proc("browser_load_url", [sp.var("NAV_URL_OUT"), 1]),
+            ], [
+                sp.call_proc("cloud_send_cmd", [sp.join("NAV:", sp.var("NAV_URL_OUT"))]),
                 sp.if_(sp.eq(sp.var("☁ PING"), 2), [
-                    sp.call_proc("js_console_log", ["INFO", sp.join("取得中: ", sp.var("NAV_RAW"))]),
-                    sp.set_var("DIRTY", 1),
+                    sp.call_proc("js_console_log", ["INFO", sp.join("取得中: ", sp.var("NAV_URL_OUT"))]),
                 ]),
             ]),
         ]),
@@ -512,6 +517,30 @@ def build_browser_ui(sp: TargetBuilder) -> None:
             sp.change_var("CLD_TX_PART", 1),
         ]),
         sp.call_proc("cloud_pump_tx", []),
+        # Start animated loading indicator for navigation / interaction / sync commands
+        sp.if_(sp.land(
+            sp.gt(sp.var("☁ PING"), 0),
+            sp.lor(
+                sp.lor(sp.contains(sp.arg("cmd"), "NAV:"), sp.contains(sp.arg("cmd"), "CLICK:")),
+                sp.lor(
+                    sp.lor(sp.eq(sp.arg("cmd"), "RELOAD"), sp.lor(sp.eq(sp.arg("cmd"), "BACK"), sp.eq(sp.arg("cmd"), "FWD"))),
+                    sp.lor(sp.contains(sp.arg("cmd"), "BM_"), sp.lor(sp.contains(sp.arg("cmd"), "SWITCH:"), sp.contains(sp.arg("cmd"), "NEWTAB:"))),
+                ),
+            ),
+        ), [
+            sp.set_var("CLD_LOADING", 1),
+            sp.set_var("CLD_LOAD_T", sp.timer()),
+            sp.set_var("CLD_LOAD_LAST", sp.timer()),
+            sp.set_var("CLD_LOAD_ANIM", 0),
+            sp.set_var("CLD_BIDX", 0),
+            sp.set_var("CLD_BTOT", 0),
+            sp.if_else(sp.contains(sp.arg("cmd"), "BM_"), [
+                sp.set_var("CLD_LOAD_MSG", "Firebase同期"),
+            ], [
+                sp.set_var("CLD_LOAD_MSG", "通信中"),
+            ]),
+            sp.call_proc("browser_draw_loading_bar", []),
+        ]),
     ])
 
     # cloud_parse_meta(meta_digits) -> updates tabs, CUR_URL, CLD_PROMPT, JS_CONSOLE
@@ -621,7 +650,13 @@ def build_browser_ui(sp: TargetBuilder) -> None:
             sp.call_proc("cloud_append_chunk", [sp.var("☁ C5")]),
             sp.change_var("CLD_EXPECT_IDX", 1),
             sp.set_var("☁ ACK", sp.var("CLD_LAST")),
+            sp.if_(sp.lt(sp.var("CLD_BIDX"), sp.var("CLD_BTOT")), [
+                sp.set_var("CLD_LOADING", 1),
+                sp.set_var("CLD_LOAD_MSG", "受信中"),
+                sp.call_proc("browser_draw_loading_bar", []),
+            ]),
             sp.if_(sp.eq(sp.var("CLD_BIDX"), sp.var("CLD_BTOT")), [
+                sp.set_var("CLD_LOADING", 0),
                 # Envelope: PAL_LEN(5) + PAL_STR + META_LEN(5) + META_STR + BODY_STR
                 sp.call_proc("cloud_slice", [sp.var("CLD_ACC"), 1, 5]),
                 sp.set_var("CLD_PAL_L", sp.add(sp.var("CLD_SUB"), 0)),
@@ -647,7 +682,7 @@ def build_browser_ui(sp: TargetBuilder) -> None:
                         sp.call_proc("cloud_decode_res", [sp.var("CLD_SUB")]),
                         sp.set_var("CUR_URL", sp.var("DEC_OUT")),
                     ], [
-                        sp.if_(sp.lnot(sp.eq(sp.var("CLD_KIND"), 4)), [
+                        sp.if_(sp.land(sp.lnot(sp.eq(sp.var("CLD_KIND"), 4)), sp.lnot(sp.eq(sp.var("CLD_KIND"), 5))), [
                             sp.call_proc("cloud_parse_meta", [sp.var("CLD_SUB")]),
                         ]),
                     ]),
@@ -690,8 +725,50 @@ def build_browser_ui(sp: TargetBuilder) -> None:
                                 ]),
                             ]),
                         ], [
-                            sp.set_var("CLD_DL_BUF", sp.var("CLD_SUB")),
-                            sp.set_var("RENDER_MODE", "dl_cloud"),
+                            sp.if_else(sp.eq(sp.var("CLD_KIND"), 5), [
+                                # Firebase Bookmarks Sync: lines of title|url
+                                sp.call_proc("cloud_decode_res", [sp.var("CLD_SUB")]),
+                                sp.set_var("BM_SYNC_L", sp.length(sp.var("DEC_OUT"))),
+                                sp.if_(sp.gt(sp.var("BM_SYNC_L"), 0), [
+                                    sp.list_delete_all("BM_TITLES"),
+                                    sp.list_delete_all("BM_URLS"),
+                                    sp.set_var("BM_SYNC_P", 1),
+                                    sp.set_var("BM_SYNC_T", ""),
+                                    sp.set_var("BM_SYNC_U", ""),
+                                    sp.set_var("BM_SYNC_MODE", 0),
+                                    sp.repeat_until(sp.gt(sp.var("BM_SYNC_P"), sp.add(sp.var("BM_SYNC_L"), 1)), [
+                                        sp.set_var("CLD_CH", sp.letter_of(sp.var("BM_SYNC_P"), sp.var("DEC_OUT"))),
+                                        sp.if_else(sp.lor(sp.eq(sp.var("CLD_CH"), "\n"), sp.gt(sp.var("BM_SYNC_P"), sp.var("BM_SYNC_L"))), [
+                                            sp.if_(sp.gt(sp.length(sp.var("BM_SYNC_U")), 0), [
+                                                sp.if_(sp.lt(sp.length(sp.var("BM_SYNC_T")), 1), [sp.set_var("BM_SYNC_T", sp.var("BM_SYNC_U"))]),
+                                                sp.list_add("BM_TITLES", sp.var("BM_SYNC_T")),
+                                                sp.list_add("BM_URLS", sp.var("BM_SYNC_U")),
+                                            ]),
+                                            sp.set_var("BM_SYNC_T", ""),
+                                            sp.set_var("BM_SYNC_U", ""),
+                                            sp.set_var("BM_SYNC_MODE", 0),
+                                        ], [
+                                            sp.if_else(sp.land(sp.eq(sp.var("CLD_CH"), "|"), sp.eq(sp.var("BM_SYNC_MODE"), 0)), [
+                                                sp.set_var("BM_SYNC_MODE", 1),
+                                            ], [
+                                                sp.if_else(sp.eq(sp.var("BM_SYNC_MODE"), 0), [
+                                                    sp.set_var("BM_SYNC_T", sp.join(sp.var("BM_SYNC_T"), sp.var("CLD_CH"))),
+                                                ], [
+                                                    sp.set_var("BM_SYNC_U", sp.join(sp.var("BM_SYNC_U"), sp.var("CLD_CH"))),
+                                                ]),
+                                            ]),
+                                        ]),
+                                        sp.change_var("BM_SYNC_P", 1),
+                                    ]),
+                                    sp.call_proc("js_console_log", ["INFO", sp.join("Firebase同期完了: ", sp.list_len("BM_URLS"))]),
+                                    sp.if_(sp.eq(sp.item_of("TAB_URLS", sp.var("ACTIVE_TAB")), "chrome://bookmarks"), [
+                                        sp.call_proc("browser_load_url", ["chrome://bookmarks", 0]),
+                                    ]),
+                                ]),
+                            ], [
+                                sp.set_var("CLD_DL_BUF", sp.var("CLD_SUB")),
+                                sp.set_var("RENDER_MODE", "dl_cloud"),
+                            ]),
                         ]),
                     ]),
                 ]),
@@ -703,6 +780,7 @@ def build_browser_ui(sp: TargetBuilder) -> None:
 
     # cloud_apply_update() -> Mode 1 (☁ PING == 1): Local WS full-length frame
     sp.fill_proc("cloud_apply_update", [
+        sp.set_var("CLD_LOADING", 0),
         sp.set_var("CLD_LAST", sp.var("☁ SEQ")),
         sp.set_var("RENDER_MODE", "fb_cloud"),
         sp.set_var("CLD_FRAME_BUF", sp.var("☁ FRAME")),
@@ -931,9 +1009,9 @@ def build_browser_ui(sp: TargetBuilder) -> None:
             sp.if_else(sp.gt(sp.var("LOAD_IDX"), 0), [
                 sp.set_var("LOAD_HTML", sp.item_of("SITE_HTML", sp.var("LOAD_IDX"))),
             ], [
-                # External http(s) link click while connected to Scratch-First scratchattach (PING=2)
+                # External http(s) link click while connected to server (PING=1 /play or PING=2 scratchattach)
                 sp.if_(sp.land(
-                    sp.eq(sp.var("☁ PING"), 2),
+                    sp.gt(sp.var("☁ PING"), 0),
                     sp.lor(sp.contains(sp.var("CUR_URL"), "http://"), sp.contains(sp.var("CUR_URL"), "https://")),
                 ), [
                     sp.call_proc("cloud_send_cmd", [sp.join("NAV:", sp.var("CUR_URL"))]),
@@ -1055,43 +1133,78 @@ def build_browser_ui(sp: TargetBuilder) -> None:
         sp.call_proc("gfx_draw_text", ["↻", -189, 153, 16, sp.var("UI_INK"), 11, 1]),
         sp.call_proc("ui_add_hit", [-192, 158, -170, 136, "reload", ""]),
         # Omnibox
-        sp.call_proc("gfx_round_rect", [-166, 156, 272, 19, 9, sp.var("UI_BG_OMNI")]),
-        sp.call_proc("gfx_draw_text", [sp.item_of("TAB_URLS", sp.var("ACTIVE_TAB")), -157, 151, 254, sp.var("UI_INK"), 9, 1]),
-        sp.call_proc("ui_add_hit", [-166, 157, 106, 136, "omni", ""]),
+        sp.call_proc("gfx_round_rect", [-166, 156, 232, 19, 9, sp.var("UI_BG_OMNI")]),
+        sp.call_proc("gfx_draw_text", [sp.item_of("TAB_URLS", sp.var("ACTIVE_TAB")), -157, 151, 214, sp.var("UI_INK"), 9, 1]),
+        sp.call_proc("ui_add_hit", [-166, 157, 66, 136, "omni", ""]),
         # Zoom － / ＋ buttons
-        sp.call_proc("gfx_round_rect", [110, 156, 18, 19, 5, sp.var("UI_BG_OMNI")]),
-        sp.call_proc("gfx_draw_text", ["－", 114, 151, 12, sp.var("UI_INK"), 9, 1]),
-        sp.call_proc("ui_add_hit", [110, 157, 128, 136, "zoom_out", ""]),
-        sp.call_proc("gfx_round_rect", [130, 156, 18, 19, 5, sp.var("UI_BG_OMNI")]),
-        sp.call_proc("gfx_draw_text", ["＋", 134, 151, 12, sp.var("UI_INK"), 9, 1]),
-        sp.call_proc("ui_add_hit", [130, 157, 148, 136, "zoom_in", ""]),
-        # Right buttons: Bookmark ★, Theme ☀, DevTools <>
-        sp.call_proc("gfx_draw_text", ["★", 156, 153, 16, "#fbbc04", 11, 1]),
-        sp.call_proc("ui_add_hit", [152, 158, 174, 136, "bm_add", ""]),
-        sp.call_proc("gfx_draw_text", ["☀", 180, 153, 16, sp.var("UI_INK"), 11, 1]),
-        sp.call_proc("ui_add_hit", [176, 158, 198, 136, "theme", ""]),
+        sp.call_proc("gfx_round_rect", [70, 156, 17, 19, 5, sp.var("UI_BG_OMNI")]),
+        sp.call_proc("gfx_draw_text", ["－", 74, 151, 11, sp.var("UI_INK"), 9, 1]),
+        sp.call_proc("ui_add_hit", [70, 157, 87, 136, "zoom_out", ""]),
+        sp.call_proc("gfx_round_rect", [89, 156, 17, 19, 5, sp.var("UI_BG_OMNI")]),
+        sp.call_proc("gfx_draw_text", ["＋", 93, 151, 11, sp.var("UI_INK"), 9, 1]),
+        sp.call_proc("ui_add_hit", [89, 157, 106, 136, "zoom_in", ""]),
+        # Right buttons: Bookmark ★, Bookmarks 📑, Settings ⚙, Theme ☀, DevTools <>
+        sp.call_proc("gfx_draw_text", ["★", 112, 153, 15, "#fbbc04", 11, 1]),
+        sp.call_proc("ui_add_hit", [108, 158, 128, 136, "bm_add", ""]),
+        sp.call_proc("gfx_draw_text", ["📑", 134, 153, 15, "#1a73e8", 11, 1]),
+        sp.call_proc("ui_add_hit", [130, 158, 150, 136, "bm_page", ""]),
+        sp.call_proc("gfx_draw_text", ["⚙", 156, 153, 15, sp.var("UI_INK"), 11, 1]),
+        sp.call_proc("ui_add_hit", [152, 158, 172, 136, "settings_page", ""]),
+        sp.call_proc("gfx_draw_text", ["☀", 178, 153, 15, sp.var("UI_INK"), 11, 1]),
+        sp.call_proc("ui_add_hit", [174, 158, 194, 136, "theme", ""]),
         sp.call_proc("gfx_draw_text", ["<>", 204, 152, 22, "#1a73e8", 9, 1]),
-        sp.call_proc("ui_add_hit", [200, 158, 236, 136, "devtools", ""]),
+        sp.call_proc("ui_add_hit", [198, 158, 236, 136, "devtools", ""]),
         # 3. Slim Bookmarks bar (y=135..118, 17px)
         sp.call_proc("gfx_rect", [-240, 135, 480, 17, sp.var("UI_BG_BAR")]),
         sp.call_proc("gfx_line", [-240, 118, 240, 118, sp.var("UI_LINE"), 1]),
         sp.set_var("BM_X", -232),
         sp.set_var("BM_I", 1),
         sp.repeat(sp.list_len("BM_TITLES"), [
-            sp.if_(sp.lt(sp.var("BM_X"), 184), [
+            sp.if_(sp.lt(sp.var("BM_X"), 130), [
                 sp.set_var("BM_LBL", sp.item_of("BM_TITLES", sp.var("BM_I"))),
-                sp.call_proc("gfx_draw_text", [sp.var("BM_LBL"), sp.var("BM_X"), 132, 56, sp.var("UI_SUB"), 8, 1]),
+                sp.call_proc("gfx_draw_text", [sp.var("BM_LBL"), sp.var("BM_X"), 132, 54, sp.var("UI_SUB"), 8, 1]),
                 sp.call_proc("ui_add_hit", [
-                    sp.var("BM_X"), 135, sp.add(sp.var("BM_X"), 58), 118,
+                    sp.var("BM_X"), 135, sp.add(sp.var("BM_X"), 56), 118,
                     "nav", sp.item_of("BM_URLS", sp.var("BM_I")),
                 ]),
-                sp.change_var("BM_X", 64),
+                sp.change_var("BM_X", 58),
             ]),
             sp.change_var("BM_I", 1),
         ]),
         # 4. Single Interactive Scrollbar hitboxes (top ▲ & bottom ▼)
         sp.call_proc("ui_add_hit", [229, sp.var("VP_TOP"), 240, sp.sub(sp.var("VP_TOP"), 14), "sb_up", ""]),
         sp.call_proc("ui_add_hit", [229, sp.add(sp.var("VP_BOT"), 14), 240, sp.var("VP_BOT"), "sb_dn", ""]),
+    ])
+
+    # browser_draw_loading_bar() -> Chrome-blue animated progress strip + spinner status pill (non-destructive)
+    sp.fill_proc("browser_draw_loading_bar", [
+        sp.set_var("DT_CLIP", 0),
+        # 3px progress track along bottom of toolbar (y=137..134)
+        sp.call_proc("gfx_rect", [-240, 137, 480, 3, "#dbeafe"]),
+        sp.if_else(sp.gt(sp.var("CLD_BTOT"), 0), [
+            # Determinate progress bar based on burst index / total
+            sp.set_var("UI_TX", sp.round(sp.mul(480, sp.div(sp.var("CLD_BIDX"), sp.var("CLD_BTOT"))))),
+            sp.if_(sp.lt(sp.var("UI_TX"), 24), [sp.set_var("UI_TX", 24)]),
+            sp.call_proc("gfx_rect", [-240, 137, sp.var("UI_TX"), 3, "#1a73e8"]),
+        ], [
+            # Indeterminate sliding bar while server renders
+            sp.set_var("UI_TX", sp.add(-240, sp.mod(sp.mul(sp.var("CLD_LOAD_ANIM"), 48), 380))),
+            sp.call_proc("gfx_rect", [sp.var("UI_TX"), 137, 110, 3, "#1a73e8"]),
+        ]),
+        # Compact live status pill on right side of bookmarks bar (x=140..236, y=134..119)
+        sp.call_proc("gfx_round_rect", [140, 134, 96, 15, 4, "#e8f0fe"]),
+        sp.set_var("BM_LBL", sp.letter_of(sp.add(sp.mod(sp.var("CLD_LOAD_ANIM"), 4), 1), "◐◓◑◒")),
+        sp.if_else(sp.gt(sp.var("CLD_BTOT"), 0), [
+            sp.call_proc("gfx_draw_text", [
+                sp.join_all(sp.var("BM_LBL"), " ", sp.var("CLD_LOAD_MSG"), " ", sp.var("CLD_BIDX"), "/", sp.var("CLD_BTOT")),
+                144, 131, 90, "#0b57d0", 8, 1,
+            ]),
+        ], [
+            sp.call_proc("gfx_draw_text", [
+                sp.join_all(sp.var("BM_LBL"), " ", sp.var("CLD_LOAD_MSG"), " ", sp.floor(sp.sub(sp.timer(), sp.var("CLD_LOAD_T"))), "s"),
+                144, 131, 90, "#0b57d0", 8, 1,
+            ]),
+        ]),
     ])
 
     # browser_draw_devtools()
@@ -1162,6 +1275,9 @@ def build_browser_ui(sp: TargetBuilder) -> None:
             sp.call_proc("browser_draw_devtools", []),
         ]),
         sp.call_proc("browser_draw_chrome", []),
+        sp.if_(sp.eq(sp.var("CLD_LOADING"), 1), [
+            sp.call_proc("browser_draw_loading_bar", []),
+        ]),
         sp.set_var("DIRTY", 0),
     ])
 
@@ -1247,10 +1363,28 @@ def build_browser_ui(sp: TargetBuilder) -> None:
                     sp.stop_this_script(),
                 ]),
                 sp.if_(sp.eq(sp.var("GSTR"), "bm_add"), [
-                    sp.list_add("BM_URLS", sp.item_of("TAB_URLS", sp.var("ACTIVE_TAB"))),
-                    sp.list_add("BM_TITLES", sp.item_of("TAB_TITLES", sp.var("ACTIVE_TAB"))),
-                    sp.call_proc("js_console_log", ["INFO", "ブックマーク追加"]),
+                    sp.set_var("BM_SYNC_U", sp.item_of("TAB_URLS", sp.var("ACTIVE_TAB"))),
+                    sp.set_var("BM_SYNC_T", sp.item_of("TAB_TITLES", sp.var("ACTIVE_TAB"))),
+                    sp.if_(sp.eq(sp.item_num_of("BM_URLS", sp.var("BM_SYNC_U")), 0), [
+                        sp.list_add("BM_URLS", sp.var("BM_SYNC_U")),
+                        sp.list_add("BM_TITLES", sp.var("BM_SYNC_T")),
+                    ]),
+                    sp.if_(sp.gt(sp.var("☁ PING"), 0), [
+                        sp.call_proc("cloud_send_cmd", [sp.join_all("BM_ADD:", sp.var("BM_SYNC_T"), "|", sp.var("BM_SYNC_U"))]),
+                    ]),
+                    sp.call_proc("js_console_log", ["INFO", sp.join("ブックマーク追加: ", sp.var("BM_SYNC_T"))]),
                     sp.set_var("DIRTY", 1),
+                    sp.stop_this_script(),
+                ]),
+                sp.if_(sp.eq(sp.var("GSTR"), "bm_page"), [
+                    sp.call_proc("browser_load_url", ["chrome://bookmarks", 1]),
+                    sp.if_(sp.gt(sp.var("☁ PING"), 0), [
+                        sp.call_proc("cloud_send_cmd", ["BM_SYNC"]),
+                    ]),
+                    sp.stop_this_script(),
+                ]),
+                sp.if_(sp.eq(sp.var("GSTR"), "settings_page"), [
+                    sp.call_proc("browser_load_url", ["chrome://settings", 1]),
                     sp.stop_this_script(),
                 ]),
                 sp.if_(sp.eq(sp.var("GSTR"), "theme"), [
@@ -1571,12 +1705,95 @@ def build_browser_ui(sp: TargetBuilder) -> None:
                                                                     ]),
                                                                 ]),
                                                             ], [
-                                                                sp.call_proc("js_call_onclick", [sp.var("GSTR")]),
-                                                                sp.if_(sp.eq(sp.var("JS_NEEDS_RELOAD_HTML"), 1), [
-                                                                    sp.set_var("JS_NEEDS_RELOAD_HTML", 0),
-                                                                    sp.call_proc("dom_parse_html", [sp.var("JS_CUSTOM_HTML")]),
+                                                                sp.if_else(sp.eq(sp.var("GSTR"), "set_engine:google"), [
+                                                                    sp.set_var("SEARCH_ENGINE", "google"),
+                                                                    sp.if_else(sp.gt(sp.item_num_of("LS_K", "sc_search_engine"), 0), [
+                                                                        sp.list_replace("LS_V", sp.item_num_of("LS_K", "sc_search_engine"), "google"),
+                                                                    ], [
+                                                                        sp.list_add("LS_K", "sc_search_engine"),
+                                                                        sp.list_add("LS_V", "google"),
+                                                                    ]),
+                                                                    sp.if_(sp.gt(sp.var("☁ PING"), 0), [
+                                                                        sp.call_proc("cloud_send_cmd", ["SET_ENGINE:google"]),
+                                                                    ]),
+                                                                    sp.call_proc("js_console_log", ["INFO", "検索エンジン: Google"]),
+                                                                    sp.call_proc("browser_load_url", ["chrome://settings", 0]),
+                                                                ], [
+                                                                    sp.if_else(sp.eq(sp.var("GSTR"), "set_engine:yahoo"), [
+                                                                        sp.set_var("SEARCH_ENGINE", "yahoo"),
+                                                                        sp.if_else(sp.gt(sp.item_num_of("LS_K", "sc_search_engine"), 0), [
+                                                                            sp.list_replace("LS_V", sp.item_num_of("LS_K", "sc_search_engine"), "yahoo"),
+                                                                        ], [
+                                                                            sp.list_add("LS_K", "sc_search_engine"),
+                                                                            sp.list_add("LS_V", "yahoo"),
+                                                                        ]),
+                                                                        sp.if_(sp.gt(sp.var("☁ PING"), 0), [
+                                                                            sp.call_proc("cloud_send_cmd", ["SET_ENGINE:yahoo"]),
+                                                                        ]),
+                                                                        sp.call_proc("js_console_log", ["INFO", "検索エンジン: Yahoo! JAPAN"]),
+                                                                        sp.call_proc("browser_load_url", ["chrome://settings", 0]),
+                                                                    ], [
+                                                                        sp.if_else(sp.eq(sp.var("GSTR"), "toggle_theme"), [
+                                                                            sp.set_var("DARK_MODE", sp.sub(1, sp.var("DARK_MODE"))),
+                                                                            sp.set_var("DIRTY", 1),
+                                                                        ], [
+                                                                            sp.if_else(sp.eq(sp.var("GSTR"), "bm_sync"), [
+                                                                                sp.if_else(sp.gt(sp.var("☁ PING"), 0), [
+                                                                                    sp.call_proc("cloud_send_cmd", ["BM_SYNC"]),
+                                                                                    sp.call_proc("js_console_log", ["INFO", "Firebaseブックマーク同期要求"]),
+                                                                                ], [
+                                                                                    sp.call_proc("js_console_log", ["WARN", "オフライン: ローカル一覧を表示中"]),
+                                                                                    sp.set_var("DIRTY", 1),
+                                                                                ]),
+                                                                            ], [
+                                                                                sp.if_else(sp.eq(sp.var("GSTR"), "bm_add_prompt"), [
+                                                                                    sp.ask_and_wait("追加するURLを入力 (例: https://www.yahoo.co.jp/):"),
+                                                                                    sp.set_var("BM_SYNC_U", sp.answer()),
+                                                                                    sp.if_(sp.gt(sp.length(sp.var("BM_SYNC_U")), 0), [
+                                                                                        sp.ask_and_wait("ブックマーク名を入力:"),
+                                                                                        sp.set_var("BM_SYNC_T", sp.answer()),
+                                                                                        sp.if_(sp.lt(sp.length(sp.var("BM_SYNC_T")), 1), [sp.set_var("BM_SYNC_T", sp.var("BM_SYNC_U"))]),
+                                                                                        sp.if_(sp.eq(sp.item_num_of("BM_URLS", sp.var("BM_SYNC_U")), 0), [
+                                                                                            sp.list_add("BM_URLS", sp.var("BM_SYNC_U")),
+                                                                                            sp.list_add("BM_TITLES", sp.var("BM_SYNC_T")),
+                                                                                        ]),
+                                                                                        sp.if_(sp.gt(sp.var("☁ PING"), 0), [
+                                                                                            sp.call_proc("cloud_send_cmd", [sp.join_all("BM_ADD:", sp.var("BM_SYNC_T"), "|", sp.var("BM_SYNC_U"))]),
+                                                                                        ]),
+                                                                                        sp.call_proc("browser_load_url", ["chrome://bookmarks", 0]),
+                                                                                    ]),
+                                                                                ], [
+                                                                                    sp.if_else(sp.contains(sp.var("GSTR"), "bm_del:"), [
+                                                                                        sp.set_var("BM_DEL_I", ""),
+                                                                                        sp.set_var("FS_P", 8),
+                                                                                        sp.repeat_until(sp.gt(sp.var("FS_P"), sp.length(sp.var("GSTR"))), [
+                                                                                            sp.set_var("BM_DEL_I", sp.join(sp.var("BM_DEL_I"), sp.letter_of(sp.var("FS_P"), sp.var("GSTR")))),
+                                                                                            sp.change_var("FS_P", 1),
+                                                                                        ]),
+                                                                                        sp.set_var("BM_DEL_I", sp.add(sp.var("BM_DEL_I"), 0)),
+                                                                                        sp.if_(sp.land(sp.gt(sp.var("BM_DEL_I"), 0), sp.lnot(sp.gt(sp.var("BM_DEL_I"), sp.list_len("BM_URLS")))), [
+                                                                                            sp.set_var("BM_SYNC_U", sp.item_of("BM_URLS", sp.var("BM_DEL_I"))),
+                                                                                            sp.list_delete("BM_URLS", sp.var("BM_DEL_I")),
+                                                                                            sp.list_delete("BM_TITLES", sp.var("BM_DEL_I")),
+                                                                                            sp.if_(sp.gt(sp.var("☁ PING"), 0), [
+                                                                                                sp.call_proc("cloud_send_cmd", [sp.join("BM_DEL:", sp.var("BM_SYNC_U"))]),
+                                                                                            ]),
+                                                                                            sp.call_proc("js_console_log", ["INFO", sp.join("ブックマーク削除: ", sp.var("BM_SYNC_U"))]),
+                                                                                            sp.call_proc("browser_load_url", ["chrome://bookmarks", 0]),
+                                                                                        ]),
+                                                                                    ], [
+                                                                                        sp.call_proc("js_call_onclick", [sp.var("GSTR")]),
+                                                                                        sp.if_(sp.eq(sp.var("JS_NEEDS_RELOAD_HTML"), 1), [
+                                                                                            sp.set_var("JS_NEEDS_RELOAD_HTML", 0),
+                                                                                            sp.call_proc("dom_parse_html", [sp.var("JS_CUSTOM_HTML")]),
+                                                                                        ]),
+                                                                                        sp.set_var("DIRTY", 1),
+                                                                                    ]),
+                                                                                ]),
+                                                                            ]),
+                                                                        ]),
+                                                                    ]),
                                                                 ]),
-                                                                sp.set_var("DIRTY", 1),
                                                             ]),
                                                         ]),
                                                     ]),
@@ -1614,7 +1831,16 @@ def build_browser_ui(sp: TargetBuilder) -> None:
         sp.set_var("ACTIVE_TAB", 1),
         sp.set_var("HIST_IDX", 1),
         sp.set_var("DARK_MODE", 0),
-        sp.set_var("DOM_ZOOM", 0.85),
+        sp.set_var("DOM_ZOOM", 0.92),
+        sp.set_var("SEARCH_ENGINE", "google"),
+        sp.if_(sp.gt(sp.item_num_of("LS_K", "sc_search_engine"), 0), [
+            sp.set_var("SEARCH_ENGINE", sp.item_of("LS_V", sp.item_num_of("LS_K", "sc_search_engine"))),
+        ]),
+        sp.set_var("CLD_LOADING", 0),
+        sp.set_var("CLD_LOAD_T", 0),
+        sp.set_var("CLD_LOAD_LAST", 0),
+        sp.set_var("CLD_LOAD_ANIM", 0),
+        sp.set_var("CLD_LOAD_MSG", "通信中"),
         sp.set_var("DEVTOOLS_OPEN", 0),
         sp.set_var("SCROLL_Y", 0),
         sp.set_var("SB_DRAG", 0),
@@ -1636,7 +1862,7 @@ def build_browser_ui(sp: TargetBuilder) -> None:
         sp.list_delete_all("CLD_TX_REQ"),
         sp.list_delete_all("CLD_TX_SEQ"),
         sp.list_delete_all("JS_CONSOLE"),
-        sp.call_proc("js_console_log", ["INFO", "ScratchChrome 3.0 起動"]),
+        sp.call_proc("js_console_log", ["INFO", "ScratchChrome 4.0 起動 (ES2026 / HD / Firebase)"]),
         sp.call_proc("browser_load_url", ["chrome://newtab", 0]),
         sp.call_proc("browser_redraw", []),
         # Wake up any already-listening Python/scratchattach server immediately
@@ -1675,6 +1901,18 @@ def build_browser_ui(sp: TargetBuilder) -> None:
             ]),
             sp.if_(sp.eq(sp.var("DIRTY"), 1), [
                 sp.call_proc("browser_redraw", []),
+            ]),
+            sp.if_(sp.eq(sp.var("CLD_LOADING"), 1), [
+                sp.if_else(sp.gt(sp.sub(sp.timer(), sp.var("CLD_LOAD_T")), 25.0), [
+                    sp.set_var("CLD_LOADING", 0),
+                    sp.set_var("DIRTY", 1),
+                ], [
+                    sp.if_(sp.gt(sp.sub(sp.timer(), sp.var("CLD_LOAD_LAST")), 0.18), [
+                        sp.set_var("CLD_LOAD_LAST", sp.timer()),
+                        sp.change_var("CLD_LOAD_ANIM", 1),
+                        sp.call_proc("browser_draw_loading_bar", []),
+                    ]),
+                ]),
             ]),
             sp.if_else(sp.mouse_down(), [
                 sp.if_else(sp.eq(sp.var("WAS_DOWN"), 0), [

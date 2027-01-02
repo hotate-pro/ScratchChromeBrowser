@@ -325,9 +325,9 @@ def main() -> int:
     assert len(vm.lists["CV_CMD"]) >= 4, f"Expected Canvas2D commands >= 4, got {vm.lists['CV_CMD']}"
     print(f"[Gate 3.3] Gallery + Canvas2D JS OK (CV_CMD={vm.lists['CV_CMD']})")
 
-    # Test 4: Navigate to JS Lab V8 (real map/filter/reduce, for loop, fn return, Math, JSON, localStorage, display:none)
+    # Test 4: Navigate to JS Lab ES2026 (real ES2026 + Lodash + jQuery + for loop + Math.sumPrecise + Set.intersection + Iterator.from)
     vm.call("browser_load_url %s %s", ["https://jslab.scratch.jp", 1])
-    assert vm.vars["PAGE_TITLE"] == "JSラボ V8互換", vm.vars["PAGE_TITLE"]
+    assert vm.vars["PAGE_TITLE"] == "JSラボ ES2026", vm.vars["PAGE_TITLE"]
     assert any("LOG" in str(x) for x in vm.lists["JS_CONSOLE"]), vm.lists["JS_CONSOLE"]
     def dom_text_of(el_id: str) -> str:
         idx = vm.lists["DOM_ID"].index(el_id) if el_id in vm.lists["DOM_ID"] else -1
@@ -337,12 +337,52 @@ def main() -> int:
     out3 = dom_text_of("out3")
     out4 = dom_text_of("out4")
     out5 = dom_text_of("out5")
-    assert "4,9,16,25,36" in out1 and "4,5,6" in out1, f"Bad out1: {out1}"
-    assert "sum=20" in out2 and "calcTri(10)=55" in out2, f"Bad out2: {out2}"
-    assert "12" in out3 and "32" in out3, f"Bad out3: {out3}"
-    assert '"ok":true' in out4 and "3.0" in out4, f"Bad out4: {out4}"
-    assert "ALL PASS" in out5, f"Bad out5: {out5}"
-    print(f"[Gate 3.4] JS Lab V8 OK (out1={out1!r}, out2={out2!r}, out3={out3!r}, out4={out4!r}, out5={out5!r})")
+    assert "sumPrecise=7" in out1 and "Error.isError=true" in out1 and "a\\+b" in out1, f"Bad out1: {out1}"
+    assert "[2,3]" in out2 and "size=2" in out2 and "[10,20]" in out2, f"Bad out2: {out2}"
+    assert "_.sum=60" in out3 and "1,2,3" in out3 and "4,9,16,25,36" in out3, f"Bad out3: {out3}"
+    assert "calcTri(10)=55" in out4 and "hypot(3,4)=5" in out4, f"Bad out4: {out4}"
+    assert "ES2026 ALL PASS" in out5, f"Bad out5: {out5}"
+    print(f"[Gate 3.4] JS Lab ES2026 + Libraries OK (out1={out1!r}, out5={out5!r})")
+
+    # Test 4b: Verify pseudo search engine removed & Settings Yahoo/Google switcher works
+    assert "https://search.scratch.jp" not in vm.lists["SITE_URLS"], "Pseudo search engine must be removed!"
+    vm.call("browser_load_url %s %s", ["chrome://settings", 1])
+    vm.call("browser_redraw", [])
+    assert vm.vars["SEARCH_ENGINE"] == "google", vm.vars["SEARCH_ENGINE"]
+    # Simulate clicking set_engine:yahoo button in Settings
+    hit_idx = next(i for i, d in enumerate(vm.lists["HIT_DATA"]) if str(d) == "set_engine:yahoo")
+    mx = (float(vm.lists["HIT_X1"][hit_idx]) + float(vm.lists["HIT_X2"][hit_idx])) / 2
+    my = (float(vm.lists["HIT_Y1"][hit_idx]) + float(vm.lists["HIT_Y2"][hit_idx])) / 2
+    vm.call("browser_handle_click %s %s", [mx, my])
+    vm.call("browser_redraw", [])
+    assert vm.vars["SEARCH_ENGINE"] == "yahoo", f"Expected yahoo after click, got {vm.vars['SEARCH_ENGINE']}"
+    # Verify keyword search routes to real Yahoo! JAPAN search URL (not pseudo search)
+    vm.call("browser_navigate_input %s", ["天気 東京"])
+    assert str(vm.vars["NAV_URL_OUT"]).startswith("https://search.yahoo.co.jp/search?p="), vm.vars["NAV_URL_OUT"]
+    # Switch back to Google and verify Google search URL
+    vm.call("browser_load_url %s %s", ["chrome://settings", 1])
+    vm.call("browser_redraw", [])
+    hit_g = next(i for i, d in enumerate(vm.lists["HIT_DATA"]) if str(d) == "set_engine:google")
+    vm.call("browser_handle_click %s %s", [
+        (float(vm.lists["HIT_X1"][hit_g]) + float(vm.lists["HIT_X2"][hit_g])) / 2,
+        (float(vm.lists["HIT_Y1"][hit_g]) + float(vm.lists["HIT_Y2"][hit_g])) / 2,
+    ])
+    vm.call("browser_redraw", [])
+    assert vm.vars["SEARCH_ENGINE"] == "google"
+    vm.call("browser_navigate_input %s", ["scratch"])
+    assert str(vm.vars["NAV_URL_OUT"]).startswith("https://www.google.com/search?hl=ja&q="), vm.vars["NAV_URL_OUT"]
+    print("[Gate 3.4b] Settings (Yahoo!/Google) + Real Search Routing OK (pseudo search removed)")
+
+    # Test 4c: Bookmarks page & HD data:image/rle decoder
+    vm.call("browser_load_url %s %s", ["chrome://bookmarks", 1])
+    vm.call("browser_redraw", [])
+    assert vm.vars["PAGE_TITLE"] == "ブックマーク", vm.vars["PAGE_TITLE"]
+    assert any(str(d) == "bm_sync" for d in vm.lists["HIT_DATA"]), "Missing Firebase sync button"
+    assert any(str(d).startswith("bm_del:") for d in vm.lists["HIT_DATA"]), "Missing delete button"
+    prev_lines = vm.pen_lines
+    vm.call("gfx_draw_data_px %s %s %s %s %s", ["data:image/rle,4x2;#ff0000,#0000ff;4x1,2x2,2x1", -100, 50, 40, 20])
+    assert vm.pen_lines > prev_lines, "Expected pen lines from data:image/rle decoder!"
+    print("[Gate 3.4c] Bookmarks UI + HD data:image/rle decoder OK")
 
     # Test 5: Navigate to CSS3 & HTML5 showcase (CSS custom properties var(--brand))
     vm.call("browser_load_url %s %s", ["https://css3.scratch.jp", 1])

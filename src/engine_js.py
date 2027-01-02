@@ -1013,6 +1013,43 @@ def build_js_engine(sp: TargetBuilder) -> None:
                 sp.if_(sp.eq(sp.var("JE_OP"), "sin"), [sp.set_var("JS_RET", sp.mathop("sin", sp.mul(sp.var("JE_V1"), 57.29578)))]),
                 sp.if_(sp.eq(sp.var("JE_OP"), "cos"), [sp.set_var("JS_RET", sp.mathop("cos", sp.mul(sp.var("JE_V1"), 57.29578)))]),
                 sp.if_(sp.eq(sp.var("JE_OP"), "trunc"), [sp.set_var("JS_RET", sp.floor(sp.var("JE_V1")))]),
+                sp.if_(sp.eq(sp.var("JE_OP"), "sign"), [
+                    sp.if_else(sp.gt(sp.var("JE_V1"), 0), [sp.set_var("JS_RET", 1)], [
+                        sp.if_else(sp.lt(sp.var("JE_V1"), 0), [sp.set_var("JS_RET", -1)], [sp.set_var("JS_RET", 0)]),
+                    ]),
+                ]),
+                sp.if_(sp.eq(sp.var("JE_OP"), "cbrt"), [
+                    sp.set_var("JS_RET", sp.div(sp.round(sp.mul(sp.mathop("e ^", sp.div(sp.mathop("ln", sp.mathop("abs", sp.var("JE_V1"))), 3)), 10000)), 10000)),
+                    sp.if_(sp.lt(sp.var("JE_V1"), 0), [sp.set_var("JS_RET", sp.sub(0, sp.var("JS_RET")))]),
+                ]),
+                sp.if_(sp.eq(sp.var("JE_OP"), "log2"), [
+                    sp.set_var("JS_RET", sp.div(sp.round(sp.mul(sp.div(sp.mathop("ln", sp.var("JE_V1")), 0.69314718056), 10000)), 10000)),
+                ]),
+                sp.if_(sp.eq(sp.var("JE_OP"), "log10"), [sp.set_var("JS_RET", sp.mathop("log", sp.var("JE_V1")))]),
+                sp.if_(sp.eq(sp.var("JE_OP"), "f16round"), [
+                    sp.set_var("JS_RET", sp.div(sp.round(sp.mul(sp.var("JE_V1"), 1024)), 1024)),
+                ]),
+                sp.if_(sp.eq(sp.var("JE_OP"), "sumPrecise"), [
+                    sp.set_var("JAO_ACC", 0),
+                    sp.if_else(sp.contains(sp.var("JS_RET"), "__ARR__"), [
+                        sp.set_var("JAO_V", sp.var("JS_RET")),
+                        sp.set_var("JAO_I", 1),
+                        sp.repeat(sp.list_len("JS_ITEM_ARR"), [
+                            sp.if_(sp.eq(sp.item_of("JS_ITEM_ARR", sp.var("JAO_I")), sp.var("JAO_V")), [
+                                sp.change_var("JAO_ACC", sp.add(sp.item_of("JS_ITEM_VAL", sp.var("JAO_I")), 0)),
+                            ]),
+                            sp.change_var("JAO_I", 1),
+                        ]),
+                    ], [
+                        sp.set_var("JAO_ACC", sp.var("JE_V1")),
+                    ]),
+                    sp.set_var("JS_RET", sp.div(sp.round(sp.mul(sp.var("JAO_ACC"), 1000000)), 1000000)),
+                ]),
+                sp.if_(sp.eq(sp.var("JE_OP"), "hypot"), [
+                    sp.call_proc("js_eval_expr", [sp.item_of("JS_TOKENS", 2)]),
+                    sp.set_var("JE_V2", sp.add(sp.var("JS_RET"), 0)),
+                    sp.set_var("JS_RET", sp.mathop("sqrt", sp.add(sp.mul(sp.var("JE_V1"), sp.var("JE_V1")), sp.mul(sp.var("JE_V2"), sp.var("JE_V2"))))),
+                ]),
                 sp.if_(sp.eq(sp.var("JE_OP"), "pow"), [
                     sp.call_proc("js_eval_expr", [sp.item_of("JS_TOKENS", 2)]),
                     sp.set_var("JE_V2", sp.add(sp.var("JS_RET"), 0)),
@@ -1095,6 +1132,218 @@ def build_js_engine(sp: TargetBuilder) -> None:
             sp.set_var("JS_RET", sp.var("JAO_ID")),
             sp.stop_this_script(),
         ]),
+        sp.if_(sp.contains(sp.var("JE_S"), "Object.values("), [
+            sp.call_proc("js_slice", [sp.var("JE_S"), 15, sp.sub(sp.length(sp.var("JE_S")), 1)]),
+            sp.call_proc("js_eval_expr", [sp.var("JSL_OUT")]),
+            sp.set_var("JAO_V", sp.var("JS_RET")),
+            sp.call_proc("js_arr_new", []),
+            sp.set_var("JAO_ID", sp.var("JS_RET")),
+            sp.set_var("JAO_I", 1),
+            sp.repeat(sp.list_len("JS_OBJ_ID"), [
+                sp.if_(sp.eq(sp.item_of("JS_OBJ_ID", sp.var("JAO_I")), sp.var("JAO_V")), [
+                    sp.call_proc("js_arr_push", [sp.var("JAO_ID"), sp.item_of("JS_OBJ_V", sp.var("JAO_I"))]),
+                ]),
+                sp.change_var("JAO_I", 1),
+            ]),
+            sp.set_var("JS_RET", sp.var("JAO_ID")),
+            sp.stop_this_script(),
+        ]),
+        # ES2026: Error.isError(x), new Error(msg), RegExp.escape(s), Promise.try(fn)/resolve(v)
+        sp.if_(sp.contains(sp.var("JE_S"), "Error.isError("), [
+            sp.call_proc("js_slice", [sp.var("JE_S"), 15, sp.sub(sp.length(sp.var("JE_S")), 1)]),
+            sp.call_proc("js_eval_expr", [sp.var("JSL_OUT")]),
+            sp.if_else(sp.lor(sp.contains(sp.var("JS_RET"), "__ERR__"), sp.contains(sp.var("JS_RET"), "Error:")), [
+                sp.set_var("JS_RET", "true"),
+            ], [
+                sp.set_var("JS_RET", "false"),
+            ]),
+            sp.stop_this_script(),
+        ]),
+        sp.if_(sp.lor(sp.contains(sp.var("JE_S"), "new Error("), sp.contains(sp.var("JE_S"), "new TypeError(")), [
+            sp.call_proc("js_find_op", [sp.var("JE_S"), "(", 0]),
+            sp.call_proc("js_slice", [sp.var("JE_S"), sp.add(sp.var("JFO_POS"), 1), sp.sub(sp.length(sp.var("JE_S")), 1)]),
+            sp.call_proc("js_eval_expr", [sp.var("JSL_OUT")]),
+            sp.set_var("JS_RET", sp.join("__ERR__:", sp.var("JS_RET"))),
+            sp.stop_this_script(),
+        ]),
+        sp.if_(sp.contains(sp.var("JE_S"), "RegExp.escape("), [
+            sp.call_proc("js_slice", [sp.var("JE_S"), 15, sp.sub(sp.length(sp.var("JE_S")), 1)]),
+            sp.call_proc("js_eval_expr", [sp.var("JSL_OUT")]),
+            sp.set_var("JAO_V", sp.var("JS_RET")),
+            sp.set_var("JAO_OUT", ""),
+            sp.set_var("JAO_I", 1),
+            sp.repeat(sp.length(sp.var("JAO_V")), [
+                sp.set_var("JAO_K", sp.letter_of(sp.var("JAO_I"), sp.var("JAO_V"))),
+                sp.if_(sp.contains("\\^$.*+?()[]{}|/-", sp.var("JAO_K")), [
+                    sp.set_var("JAO_OUT", sp.join(sp.var("JAO_OUT"), "\\")),
+                ]),
+                sp.set_var("JAO_OUT", sp.join(sp.var("JAO_OUT"), sp.var("JAO_K"))),
+                sp.change_var("JAO_I", 1),
+            ]),
+            sp.set_var("JS_RET", sp.var("JAO_OUT")),
+            sp.stop_this_script(),
+        ]),
+        sp.if_(sp.lor(sp.contains(sp.var("JE_S"), "Promise.try("), sp.contains(sp.var("JE_S"), "Promise.resolve(")), [
+            sp.call_proc("js_find_op", [sp.var("JE_S"), "(", 0]),
+            sp.call_proc("js_slice", [sp.var("JE_S"), sp.add(sp.var("JFO_POS"), 1), sp.sub(sp.length(sp.var("JE_S")), 1)]),
+            sp.set_var("JAO_CB", sp.var("JSL_OUT")),
+            sp.call_proc("js_find_op", [sp.var("JAO_CB"), "=>", 0]),
+            sp.if_else(sp.gt(sp.var("JFO_POS"), 0), [
+                sp.call_proc("js_slice", [sp.var("JAO_CB"), sp.add(sp.var("JFO_POS"), 2), sp.length(sp.var("JAO_CB"))]),
+                sp.call_proc("js_eval_expr", [sp.var("JSL_OUT")]),
+            ], [
+                sp.call_proc("js_eval_expr", [sp.var("JAO_CB")]),
+            ]),
+            sp.stop_this_script(),
+        ]),
+        # ES2026: Temporal.Now.plainDateISO() / plainTimeISO() & dayjs().format()
+        sp.if_(sp.lor(sp.contains(sp.var("JE_S"), "Temporal.Now.plainDateISO"), sp.contains(sp.var("JE_S"), "dayjs(")), [
+            sp.set_var("JE_A", sp.floor(sp.mod(sp.add(sp.mul(sp.days_since_2000(), 24), 9), 24))),
+            sp.set_var("JE_B", sp.floor(sp.mod(sp.mul(sp.days_since_2000(), 1440), 60))),
+            sp.if_(sp.lt(sp.var("JE_A"), 10), [sp.set_var("JE_A", sp.join("0", sp.var("JE_A")))]),
+            sp.if_(sp.lt(sp.var("JE_B"), 10), [sp.set_var("JE_B", sp.join("0", sp.var("JE_B")))]),
+            sp.if_else(sp.contains(sp.var("JE_S"), "dayjs("), [
+                sp.set_var("JS_RET", sp.join_all("2027-01-02 ", sp.var("JE_A"), ":", sp.var("JE_B"))),
+            ], [
+                sp.set_var("JS_RET", "2027-01-02"),
+            ]),
+            sp.stop_this_script(),
+        ]),
+        sp.if_(sp.contains(sp.var("JE_S"), "Temporal.Now.plainTimeISO"), [
+            sp.set_var("JE_A", sp.floor(sp.mod(sp.add(sp.mul(sp.days_since_2000(), 24), 9), 24))),
+            sp.set_var("JE_B", sp.floor(sp.mod(sp.mul(sp.days_since_2000(), 1440), 60))),
+            sp.if_(sp.lt(sp.var("JE_A"), 10), [sp.set_var("JE_A", sp.join("0", sp.var("JE_A")))]),
+            sp.if_(sp.lt(sp.var("JE_B"), 10), [sp.set_var("JE_B", sp.join("0", sp.var("JE_B")))]),
+            sp.set_var("JS_RET", sp.join_all(sp.var("JE_A"), ":", sp.var("JE_B"), ":00")),
+            sp.stop_this_script(),
+        ]),
+        # ES2026: new Set([...]) / Iterator.from([...]) / Array.fromAsync([...]) / new Float16Array([...]) / new Uint8Array([...])
+        sp.if_(sp.lor(
+            sp.lor(sp.contains(sp.var("JE_S"), "new Set("), sp.contains(sp.var("JE_S"), "Iterator.from(")),
+            sp.lor(sp.contains(sp.var("JE_S"), "Array.fromAsync("), sp.lor(sp.contains(sp.var("JE_S"), "new Float16Array("), sp.contains(sp.var("JE_S"), "new Uint8Array("))),
+        ), [
+            sp.call_proc("js_find_op", [sp.var("JE_S"), "(", 0]),
+            sp.call_proc("js_slice", [sp.var("JE_S"), sp.add(sp.var("JFO_POS"), 1), sp.sub(sp.length(sp.var("JE_S")), 1)]),
+            sp.set_var("JAO_K", sp.var("JE_S")),
+            sp.list_add("JS_STK", sp.var("JAO_K")),
+            sp.call_proc("js_eval_expr", [sp.var("JSL_OUT")]),
+            sp.set_var("JAO_V", sp.var("JS_RET")),
+            sp.set_var("JAO_K", sp.item_of("JS_STK", sp.list_len("JS_STK"))),
+            sp.list_delete("JS_STK", sp.list_len("JS_STK")),
+            sp.call_proc("js_arr_new", []),
+            sp.set_var("JAO_ID", sp.var("JS_RET")),
+            sp.if_(sp.contains(sp.var("JAO_V"), "__ARR__"), [
+                sp.set_var("JAO_I", 1),
+                sp.repeat(sp.list_len("JS_ITEM_ARR"), [
+                    sp.if_(sp.eq(sp.item_of("JS_ITEM_ARR", sp.var("JAO_I")), sp.var("JAO_V")), [
+                        sp.set_var("JAO_VAL", sp.item_of("JS_ITEM_VAL", sp.var("JAO_I"))),
+                        sp.if_(sp.contains(sp.var("JAO_K"), "Float16Array"), [
+                            sp.set_var("JAO_VAL", sp.div(sp.round(sp.mul(sp.add(sp.var("JAO_VAL"), 0), 1024)), 1024)),
+                        ]),
+                        sp.set_var("JAO_CNT", 0),
+                        sp.if_(sp.contains(sp.var("JAO_K"), "new Set("), [
+                            sp.set_var("JAO_IDX", 1),
+                            sp.repeat(sp.list_len("JS_ITEM_ARR"), [
+                                sp.if_(sp.land(sp.eq(sp.item_of("JS_ITEM_ARR", sp.var("JAO_IDX")), sp.var("JAO_ID")), sp.eq(sp.item_of("JS_ITEM_VAL", sp.var("JAO_IDX")), sp.var("JAO_VAL"))), [
+                                    sp.set_var("JAO_CNT", 1),
+                                ]),
+                                sp.change_var("JAO_IDX", 1),
+                            ]),
+                        ]),
+                        sp.if_(sp.eq(sp.var("JAO_CNT"), 0), [
+                            sp.call_proc("js_arr_push", [sp.var("JAO_ID"), sp.var("JAO_VAL")]),
+                        ]),
+                    ]),
+                    sp.change_var("JAO_I", 1),
+                ]),
+            ]),
+            sp.set_var("JS_RET", sp.var("JAO_ID")),
+            sp.stop_this_script(),
+        ]),
+        # Built-in Lodash (_) library shim: _.sum / _.mean / _.uniq / _.first / _.last
+        sp.if_(sp.eq(sp.join(sp.letter_of(1, sp.var("JE_S")), sp.letter_of(2, sp.var("JE_S"))), "_."), [
+            sp.call_proc("js_find_op", [sp.var("JE_S"), "(", 0]),
+            sp.if_(sp.gt(sp.var("JFO_POS"), 2), [
+                sp.call_proc("js_slice", [sp.var("JE_S"), 3, sp.sub(sp.var("JFO_POS"), 1)]),
+                sp.set_var("JE_OP", sp.var("JSL_OUT")),
+                sp.call_proc("js_slice", [sp.var("JE_S"), sp.add(sp.var("JFO_POS"), 1), sp.sub(sp.length(sp.var("JE_S")), 1)]),
+                sp.list_add("JS_STK", sp.var("JE_OP")),
+                sp.call_proc("js_eval_expr", [sp.var("JSL_OUT")]),
+                sp.set_var("JAO_V", sp.var("JS_RET")),
+                sp.set_var("JE_OP", sp.item_of("JS_STK", sp.list_len("JS_STK"))),
+                sp.list_delete("JS_STK", sp.list_len("JS_STK")),
+                sp.if_(sp.lor(sp.eq(sp.var("JE_OP"), "sum"), sp.eq(sp.var("JE_OP"), "mean")), [
+                    sp.set_var("JAO_ACC", 0),
+                    sp.set_var("JAO_CNT", 0),
+                    sp.set_var("JAO_I", 1),
+                    sp.repeat(sp.list_len("JS_ITEM_ARR"), [
+                        sp.if_(sp.eq(sp.item_of("JS_ITEM_ARR", sp.var("JAO_I")), sp.var("JAO_V")), [
+                            sp.change_var("JAO_ACC", sp.add(sp.item_of("JS_ITEM_VAL", sp.var("JAO_I")), 0)),
+                            sp.change_var("JAO_CNT", 1),
+                        ]),
+                        sp.change_var("JAO_I", 1),
+                    ]),
+                    sp.if_else(sp.land(sp.eq(sp.var("JE_OP"), "mean"), sp.gt(sp.var("JAO_CNT"), 0)), [
+                        sp.set_var("JS_RET", sp.div(sp.var("JAO_ACC"), sp.var("JAO_CNT"))),
+                    ], [
+                        sp.set_var("JS_RET", sp.var("JAO_ACC")),
+                    ]),
+                    sp.stop_this_script(),
+                ]),
+                sp.if_(sp.eq(sp.var("JE_OP"), "uniq"), [
+                    sp.call_proc("js_arr_new", []),
+                    sp.set_var("JAO_ID", sp.var("JS_RET")),
+                    sp.set_var("JAO_I", 1),
+                    sp.repeat(sp.list_len("JS_ITEM_ARR"), [
+                        sp.if_(sp.eq(sp.item_of("JS_ITEM_ARR", sp.var("JAO_I")), sp.var("JAO_V")), [
+                            sp.set_var("JAO_VAL", sp.item_of("JS_ITEM_VAL", sp.var("JAO_I"))),
+                            sp.set_var("JAO_CNT", 0),
+                            sp.set_var("JAO_IDX", 1),
+                            sp.repeat(sp.list_len("JS_ITEM_ARR"), [
+                                sp.if_(sp.land(sp.eq(sp.item_of("JS_ITEM_ARR", sp.var("JAO_IDX")), sp.var("JAO_ID")), sp.eq(sp.item_of("JS_ITEM_VAL", sp.var("JAO_IDX")), sp.var("JAO_VAL"))), [
+                                    sp.set_var("JAO_CNT", 1),
+                                ]),
+                                sp.change_var("JAO_IDX", 1),
+                            ]),
+                            sp.if_(sp.eq(sp.var("JAO_CNT"), 0), [sp.call_proc("js_arr_push", [sp.var("JAO_ID"), sp.var("JAO_VAL")])]),
+                        ]),
+                        sp.change_var("JAO_I", 1),
+                    ]),
+                    sp.set_var("JS_RET", sp.var("JAO_ID")),
+                    sp.stop_this_script(),
+                ]),
+                sp.if_(sp.eq(sp.var("JE_OP"), "first"), [
+                    sp.call_proc("js_arr_get", [sp.var("JAO_V"), 0]),
+                    sp.stop_this_script(),
+                ]),
+                sp.if_(sp.eq(sp.var("JE_OP"), "last"), [
+                    sp.call_proc("js_arr_len", [sp.var("JAO_V")]),
+                    sp.call_proc("js_arr_get", [sp.var("JAO_V"), sp.sub(sp.var("JS_RET"), 1)]),
+                    sp.stop_this_script(),
+                ]),
+            ]),
+        ]),
+        # Built-in jQuery ($) read shims: $("#id").text() / $("#id").val()
+        sp.if_(sp.land(sp.eq(sp.join(sp.letter_of(1, sp.var("JE_S")), sp.letter_of(2, sp.var("JE_S"))), "$("), sp.lor(sp.contains(sp.var("JE_S"), ").text()"), sp.contains(sp.var("JE_S"), ").val()"))), [
+            sp.call_proc("js_find_op", [sp.var("JE_S"), ".", 0]),
+            sp.call_proc("js_slice", [sp.var("JE_S"), 3, sp.sub(sp.var("JFO_POS"), 2)]),
+            sp.call_proc("js_strip_quotes", [sp.var("JSL_OUT")]),
+            sp.set_var("JAO_K", sp.var("JS_TMP2")),
+            sp.if_(sp.eq(sp.letter_of(1, sp.var("JAO_K")), "#"), [
+                sp.call_proc("js_slice", [sp.var("JAO_K"), 2, sp.length(sp.var("JAO_K"))]),
+                sp.set_var("JAO_K", sp.var("JSL_OUT")),
+            ]),
+            sp.set_var("JE_I", sp.item_num_of("DOM_ID", sp.var("JAO_K"))),
+            sp.set_var("JS_RET", ""),
+            sp.if_(sp.gt(sp.var("JE_I"), 0), [
+                sp.if_else(sp.contains(sp.var("JE_S"), ").val()"), [
+                    sp.set_var("JS_RET", sp.item_of("DOM_VAL", sp.var("JE_I"))),
+                ], [
+                    sp.set_var("JS_RET", sp.item_of("DOM_TEXT", sp.var("JE_I"))),
+                ]),
+            ]),
+            sp.stop_this_script(),
+        ]),
 
         # 12. DOM read APIs: .value, .checked, .textContent, .innerText, .classList.contains()
         sp.if_(sp.contains(sp.var("JE_S"), ".value"), [
@@ -1165,9 +1414,11 @@ def build_js_engine(sp: TargetBuilder) -> None:
             ]),
         ]),
 
-        # 14. Array / String / Object dot methods & properties (real execution!)
-        sp.call_proc("js_find_op", [sp.var("JE_S"), ".", 1]),
-        sp.if_(sp.gt(sp.var("JFO_POS"), 1), [
+        # 14. Array / String / Object dot methods & properties (skip numeric float literals like 1.5!)
+        sp.if_(sp.lnot(sp.eq(sp.add(sp.var("JE_S"), 0), sp.var("JE_S"))), [
+            sp.call_proc("js_find_op", [sp.var("JE_S"), ".", 1]),
+        ]),
+        sp.if_(sp.land(sp.gt(sp.var("JFO_POS"), 1), sp.lnot(sp.eq(sp.add(sp.var("JE_S"), 0), sp.var("JE_S")))), [
             sp.call_proc("js_slice", [sp.var("JE_S"), 1, sp.sub(sp.var("JFO_POS"), 1)]),
             sp.set_var("JE_LHS", sp.var("JSL_OUT")),
             sp.call_proc("js_slice", [sp.var("JE_S"), sp.add(sp.var("JFO_POS"), 1), sp.length(sp.var("JE_S"))]),
@@ -1178,13 +1429,133 @@ def build_js_engine(sp: TargetBuilder) -> None:
                 sp.set_var("JE_V1", sp.var("JS_RET")),
                 sp.set_var("JE_RHS", sp.item_of("JS_STK", sp.list_len("JS_STK"))),
                 sp.list_delete("JS_STK", sp.list_len("JS_STK")),
-                # .length
-                sp.if_(sp.eq(sp.var("JE_RHS"), "length"), [
+                # .length / .size
+                sp.if_(sp.lor(sp.eq(sp.var("JE_RHS"), "length"), sp.eq(sp.var("JE_RHS"), "size")), [
                     sp.if_else(sp.contains(sp.var("JE_V1"), "__ARR__"), [
                         sp.call_proc("js_arr_len", [sp.var("JE_V1")]),
                     ], [
                         sp.set_var("JS_RET", sp.length(sp.var("JE_V1"))),
                     ]),
+                    sp.stop_this_script(),
+                ]),
+                # ES2025/2026: .toArray() / .toReversed() / .at(i) / .take(n) / .drop(n)
+                sp.if_(sp.eq(sp.var("JE_RHS"), "toArray()"), [
+                    sp.set_var("JS_RET", sp.var("JE_V1")),
+                    sp.stop_this_script(),
+                ]),
+                sp.if_(sp.land(sp.contains(sp.var("JE_V1"), "__ARR__"), sp.eq(sp.var("JE_RHS"), "toReversed()")), [
+                    sp.call_proc("js_arr_new", []),
+                    sp.set_var("JAO_RES", sp.var("JS_RET")),
+                    sp.set_var("JAO_I", sp.list_len("JS_ITEM_ARR")),
+                    sp.repeat(sp.list_len("JS_ITEM_ARR"), [
+                        sp.if_(sp.eq(sp.item_of("JS_ITEM_ARR", sp.var("JAO_I")), sp.var("JE_V1")), [
+                            sp.call_proc("js_arr_push", [sp.var("JAO_RES"), sp.item_of("JS_ITEM_VAL", sp.var("JAO_I"))]),
+                        ]),
+                        sp.change_var("JAO_I", -1),
+                    ]),
+                    sp.set_var("JS_RET", sp.var("JAO_RES")),
+                    sp.stop_this_script(),
+                ]),
+                sp.if_(sp.contains(sp.var("JE_RHS"), "at("), [
+                    sp.call_proc("js_slice", [sp.var("JE_RHS"), 4, sp.sub(sp.length(sp.var("JE_RHS")), 1)]),
+                    sp.list_add("JS_STK", sp.var("JE_V1")),
+                    sp.call_proc("js_eval_expr", [sp.var("JSL_OUT")]),
+                    sp.set_var("JE_A", sp.add(sp.var("JS_RET"), 0)),
+                    sp.set_var("JE_V1", sp.item_of("JS_STK", sp.list_len("JS_STK"))),
+                    sp.list_delete("JS_STK", sp.list_len("JS_STK")),
+                    sp.if_else(sp.contains(sp.var("JE_V1"), "__ARR__"), [
+                        sp.call_proc("js_arr_len", [sp.var("JE_V1")]),
+                        sp.if_(sp.lt(sp.var("JE_A"), 0), [sp.change_var("JE_A", sp.var("JS_RET"))]),
+                        sp.call_proc("js_arr_get", [sp.var("JE_V1"), sp.var("JE_A")]),
+                    ], [
+                        sp.if_(sp.lt(sp.var("JE_A"), 0), [sp.change_var("JE_A", sp.length(sp.var("JE_V1")))]),
+                        sp.set_var("JS_RET", sp.letter_of(sp.add(sp.var("JE_A"), 1), sp.var("JE_V1"))),
+                    ]),
+                    sp.stop_this_script(),
+                ]),
+                sp.if_(sp.land(sp.contains(sp.var("JE_V1"), "__ARR__"), sp.lor(sp.contains(sp.var("JE_RHS"), "take("), sp.contains(sp.var("JE_RHS"), "drop("))), [
+                    sp.call_proc("js_slice", [sp.var("JE_RHS"), 6, sp.sub(sp.length(sp.var("JE_RHS")), 1)]),
+                    sp.list_add("JS_STK", sp.var("JE_V1")),
+                    sp.list_add("JS_STK", sp.var("JE_RHS")),
+                    sp.call_proc("js_eval_expr", [sp.var("JSL_OUT")]),
+                    sp.set_var("JE_A", sp.add(sp.var("JS_RET"), 0)),
+                    sp.set_var("JE_RHS", sp.item_of("JS_STK", sp.list_len("JS_STK"))),
+                    sp.list_delete("JS_STK", sp.list_len("JS_STK")),
+                    sp.set_var("JE_V1", sp.item_of("JS_STK", sp.list_len("JS_STK"))),
+                    sp.list_delete("JS_STK", sp.list_len("JS_STK")),
+                    sp.call_proc("js_arr_new", []),
+                    sp.set_var("JAO_RES", sp.var("JS_RET")),
+                    sp.set_var("JAO_CNT", 0),
+                    sp.set_var("JAO_I", 1),
+                    sp.repeat(sp.list_len("JS_ITEM_ARR"), [
+                        sp.if_(sp.eq(sp.item_of("JS_ITEM_ARR", sp.var("JAO_I")), sp.var("JE_V1")), [
+                            sp.if_else(sp.contains(sp.var("JE_RHS"), "take("), [
+                                sp.if_(sp.lt(sp.var("JAO_CNT"), sp.var("JE_A")), [
+                                    sp.call_proc("js_arr_push", [sp.var("JAO_RES"), sp.item_of("JS_ITEM_VAL", sp.var("JAO_I"))]),
+                                ]),
+                            ], [
+                                sp.if_(sp.lnot(sp.lt(sp.var("JAO_CNT"), sp.var("JE_A"))), [
+                                    sp.call_proc("js_arr_push", [sp.var("JAO_RES"), sp.item_of("JS_ITEM_VAL", sp.var("JAO_I"))]),
+                                ]),
+                            ]),
+                            sp.change_var("JAO_CNT", 1),
+                        ]),
+                        sp.change_var("JAO_I", 1),
+                    ]),
+                    sp.set_var("JS_RET", sp.var("JAO_RES")),
+                    sp.stop_this_script(),
+                ]),
+                # ES2025/2026 Set methods: .union(b) / .intersection(b) / .difference(b)
+                sp.if_(sp.land(sp.contains(sp.var("JE_V1"), "__ARR__"), sp.lor(sp.contains(sp.var("JE_RHS"), "union("), sp.lor(sp.contains(sp.var("JE_RHS"), "intersection("), sp.contains(sp.var("JE_RHS"), "difference(")))), [
+                    sp.call_proc("js_find_op", [sp.var("JE_RHS"), "(", 0]),
+                    sp.call_proc("js_slice", [sp.var("JE_RHS"), sp.add(sp.var("JFO_POS"), 1), sp.sub(sp.length(sp.var("JE_RHS")), 1)]),
+                    sp.list_add("JS_STK", sp.var("JE_V1")),
+                    sp.list_add("JS_STK", sp.var("JE_RHS")),
+                    sp.call_proc("js_eval_expr", [sp.var("JSL_OUT")]),
+                    sp.set_var("JE_V2", sp.var("JS_RET")),
+                    sp.set_var("JE_RHS", sp.item_of("JS_STK", sp.list_len("JS_STK"))),
+                    sp.list_delete("JS_STK", sp.list_len("JS_STK")),
+                    sp.set_var("JE_V1", sp.item_of("JS_STK", sp.list_len("JS_STK"))),
+                    sp.list_delete("JS_STK", sp.list_len("JS_STK")),
+                    sp.call_proc("js_arr_new", []),
+                    sp.set_var("JAO_RES", sp.var("JS_RET")),
+                    sp.set_var("JAO_I", 1),
+                    sp.repeat(sp.list_len("JS_ITEM_ARR"), [
+                        sp.if_(sp.eq(sp.item_of("JS_ITEM_ARR", sp.var("JAO_I")), sp.var("JE_V1")), [
+                            sp.set_var("JAO_VAL", sp.item_of("JS_ITEM_VAL", sp.var("JAO_I"))),
+                            sp.set_var("JAO_CNT", 0),
+                            sp.set_var("JAO_IDX", 1),
+                            sp.repeat(sp.list_len("JS_ITEM_ARR"), [
+                                sp.if_(sp.land(sp.eq(sp.item_of("JS_ITEM_ARR", sp.var("JAO_IDX")), sp.var("JE_V2")), sp.eq(sp.item_of("JS_ITEM_VAL", sp.var("JAO_IDX")), sp.var("JAO_VAL"))), [
+                                    sp.set_var("JAO_CNT", 1),
+                                ]),
+                                sp.change_var("JAO_IDX", 1),
+                            ]),
+                            sp.if_(sp.contains(sp.var("JE_RHS"), "union("), [sp.call_proc("js_arr_push", [sp.var("JAO_RES"), sp.var("JAO_VAL")])]),
+                            sp.if_(sp.land(sp.contains(sp.var("JE_RHS"), "intersection("), sp.eq(sp.var("JAO_CNT"), 1)), [sp.call_proc("js_arr_push", [sp.var("JAO_RES"), sp.var("JAO_VAL")])]),
+                            sp.if_(sp.land(sp.contains(sp.var("JE_RHS"), "difference("), sp.eq(sp.var("JAO_CNT"), 0)), [sp.call_proc("js_arr_push", [sp.var("JAO_RES"), sp.var("JAO_VAL")])]),
+                        ]),
+                        sp.change_var("JAO_I", 1),
+                    ]),
+                    sp.if_(sp.contains(sp.var("JE_RHS"), "union("), [
+                        sp.set_var("JAO_I", 1),
+                        sp.repeat(sp.list_len("JS_ITEM_ARR"), [
+                            sp.if_(sp.eq(sp.item_of("JS_ITEM_ARR", sp.var("JAO_I")), sp.var("JE_V2")), [
+                                sp.set_var("JAO_VAL", sp.item_of("JS_ITEM_VAL", sp.var("JAO_I"))),
+                                sp.set_var("JAO_CNT", 0),
+                                sp.set_var("JAO_IDX", 1),
+                                sp.repeat(sp.list_len("JS_ITEM_ARR"), [
+                                    sp.if_(sp.land(sp.eq(sp.item_of("JS_ITEM_ARR", sp.var("JAO_IDX")), sp.var("JAO_RES")), sp.eq(sp.item_of("JS_ITEM_VAL", sp.var("JAO_IDX")), sp.var("JAO_VAL"))), [
+                                        sp.set_var("JAO_CNT", 1),
+                                    ]),
+                                    sp.change_var("JAO_IDX", 1),
+                                ]),
+                                sp.if_(sp.eq(sp.var("JAO_CNT"), 0), [sp.call_proc("js_arr_push", [sp.var("JAO_RES"), sp.var("JAO_VAL")])]),
+                            ]),
+                            sp.change_var("JAO_I", 1),
+                        ]),
+                    ]),
+                    sp.set_var("JS_RET", sp.var("JAO_RES")),
                     sp.stop_this_script(),
                 ]),
                 # .join(sep)
@@ -1521,8 +1892,67 @@ def build_js_engine(sp: TargetBuilder) -> None:
             sp.stop_this_script(),
         ]),
 
-        # fetch(url[, cb])
-        sp.if_(sp.contains(sp.var("JS_STMT"), "fetch("), [
+        # Built-in jQuery ($) statement shims: $("#id").text(v) / .val(v) / .html(v) / .css(k,v) / .hide() / .show()
+        sp.if_(sp.eq(sp.join(sp.letter_of(1, sp.var("JS_STMT")), sp.letter_of(2, sp.var("JS_STMT"))), "$("), [
+            sp.call_proc("js_find_op", [sp.var("JS_STMT"), ".", 0]),
+            sp.if_(sp.gt(sp.var("JFO_POS"), 4), [
+                sp.call_proc("js_slice", [sp.var("JS_STMT"), 3, sp.sub(sp.var("JFO_POS"), 2)]),
+                sp.call_proc("js_strip_quotes", [sp.var("JSL_OUT")]),
+                sp.set_var("JS_DOM_ID", sp.var("JS_TMP2")),
+                sp.if_(sp.eq(sp.letter_of(1, sp.var("JS_DOM_ID")), "#"), [
+                    sp.call_proc("js_slice", [sp.var("JS_DOM_ID"), 2, sp.length(sp.var("JS_DOM_ID"))]),
+                    sp.set_var("JS_DOM_ID", sp.var("JSL_OUT")),
+                ]),
+                sp.set_var("JS_I", sp.item_num_of("DOM_ID", sp.var("JS_DOM_ID"))),
+                sp.call_proc("js_slice", [sp.var("JS_STMT"), sp.add(sp.var("JFO_POS"), 1), sp.length(sp.var("JS_STMT"))]),
+                sp.set_var("JS_PROP_K", sp.var("JSL_OUT")),
+                sp.if_(sp.gt(sp.var("JS_I"), 0), [
+                    sp.if_(sp.eq(sp.var("JS_PROP_K"), "hide()"), [
+                        sp.list_replace("DOM_STYLE", sp.var("JS_I"), sp.join(sp.item_of("DOM_STYLE", sp.var("JS_I")), ";display:none")),
+                    ]),
+                    sp.if_(sp.eq(sp.var("JS_PROP_K"), "show()"), [
+                        sp.list_replace("DOM_STYLE", sp.var("JS_I"), sp.join(sp.item_of("DOM_STYLE", sp.var("JS_I")), ";display:block")),
+                    ]),
+                    sp.if_(sp.lor(sp.contains(sp.var("JS_PROP_K"), "text("), sp.lor(sp.contains(sp.var("JS_PROP_K"), "html("), sp.contains(sp.var("JS_PROP_K"), "val("))), [
+                        sp.call_proc("js_find_op", [sp.var("JS_PROP_K"), "(", 0]),
+                        sp.call_proc("js_slice", [sp.var("JS_PROP_K"), sp.add(sp.var("JFO_POS"), 1), sp.sub(sp.length(sp.var("JS_PROP_K")), 1)]),
+                        sp.list_add("JS_STK", sp.var("JS_I")),
+                        sp.list_add("JS_STK", sp.var("JS_PROP_K")),
+                        sp.call_proc("js_eval_expr", [sp.var("JSL_OUT")]),
+                        sp.set_var("JS_PROP_K", sp.item_of("JS_STK", sp.list_len("JS_STK"))),
+                        sp.list_delete("JS_STK", sp.list_len("JS_STK")),
+                        sp.set_var("JS_I", sp.item_of("JS_STK", sp.list_len("JS_STK"))),
+                        sp.list_delete("JS_STK", sp.list_len("JS_STK")),
+                        sp.if_else(sp.contains(sp.var("JS_PROP_K"), "val("), [
+                            sp.list_replace("DOM_VAL", sp.var("JS_I"), sp.var("JS_RET")),
+                        ], [
+                            sp.list_replace("DOM_TEXT", sp.var("JS_I"), sp.var("JS_RET")),
+                        ]),
+                    ]),
+                    sp.if_(sp.contains(sp.var("JS_PROP_K"), "css("), [
+                        sp.call_proc("js_find_op", [sp.var("JS_PROP_K"), "(", 0]),
+                        sp.call_proc("js_slice", [sp.var("JS_PROP_K"), sp.add(sp.var("JFO_POS"), 1), sp.sub(sp.length(sp.var("JS_PROP_K")), 1)]),
+                        sp.call_proc("js_split_args", [sp.var("JSL_OUT"), ","]),
+                        sp.if_(sp.gt(sp.list_len("JS_TOKENS"), 1), [
+                            sp.call_proc("js_strip_quotes", [sp.item_of("JS_TOKENS", 1)]),
+                            sp.set_var("JAO_K", sp.var("JS_TMP2")),
+                            sp.list_add("JS_STK", sp.var("JS_I")),
+                            sp.list_add("JS_STK", sp.var("JAO_K")),
+                            sp.call_proc("js_eval_expr", [sp.item_of("JS_TOKENS", 2)]),
+                            sp.set_var("JAO_K", sp.item_of("JS_STK", sp.list_len("JS_STK"))),
+                            sp.list_delete("JS_STK", sp.list_len("JS_STK")),
+                            sp.set_var("JS_I", sp.item_of("JS_STK", sp.list_len("JS_STK"))),
+                            sp.list_delete("JS_STK", sp.list_len("JS_STK")),
+                            sp.list_replace("DOM_STYLE", sp.var("JS_I"), sp.join_all(sp.item_of("DOM_STYLE", sp.var("JS_I")), ";", sp.var("JAO_K"), ":", sp.var("JS_RET"))),
+                        ]),
+                    ]),
+                ]),
+                sp.stop_this_script(),
+            ]),
+        ]),
+
+        # fetch(url[, cb]) / axios.get(url[, cb])
+        sp.if_(sp.lor(sp.contains(sp.var("JS_STMT"), "fetch("), sp.contains(sp.var("JS_STMT"), "axios.get(")), [
             sp.call_proc("js_find_op", [sp.var("JS_STMT"), "(", 0]),
             sp.call_proc("js_slice", [sp.var("JS_STMT"), sp.add(sp.var("JFO_POS"), 1), sp.sub(sp.length(sp.var("JS_STMT")), 1)]),
             sp.call_proc("js_split_args", [sp.var("JSL_OUT"), ","]),

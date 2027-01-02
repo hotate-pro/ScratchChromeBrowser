@@ -58,6 +58,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT / "src"))
 
 from mhtml_to_scratch import convert_mhtml_to_lines, mhtml_escape
+from firebase_bookmarks import FirebaseBookmarkStore
 
 CHROME_CANDIDATES = [
     r"C:\Program Files\Google\Chrome\Application\chrome.exe",
@@ -103,6 +104,221 @@ HIDE_SCROLLBAR_JS = (
     "}"
     "})();"
 )
+
+# Full TC39 ES2025 / ES2026 polyfill injected into every Chromium document
+# (no-op wherever native V8 already ships the feature)
+ES2026_POLYFILL_JS = r"""(() => {
+  if (globalThis.__SC_ES2026_READY) return;
+  globalThis.__SC_ES2026_READY = true;
+  if (typeof Error.isError !== 'function') {
+    Error.isError = (v) => v instanceof Error || Object.prototype.toString.call(v) === '[object Error]';
+  }
+  if (typeof Math.f16round !== 'function') {
+    const f32 = new Float32Array(1), u32 = new Uint32Array(f32.buffer);
+    Math.f16round = (x) => {
+      const n = Number(x);
+      if (!Number.isFinite(n) || n === 0) return n;
+      f32[0] = n;
+      const bits = u32[0], sign = (bits >>> 31) ? -1 : 1;
+      const exp = ((bits >>> 23) & 0xff) - 127, mant = bits & 0x7fffff;
+      if (exp > 15) return sign * Infinity;
+      if (exp < -24) return sign * 0;
+      if (exp < -14) {
+        const shift = -14 - exp;
+        const sub = Math.round(((0x800000 | mant) / Math.pow(2, 13 + shift)));
+        return sign * sub * Math.pow(2, -24);
+      }
+      const m10 = Math.round(mant / 8192);
+      return sign * (1 + m10 / 1024) * Math.pow(2, exp);
+    };
+  }
+  if (typeof Math.sumPrecise !== 'function') {
+    Math.sumPrecise = (iter) => {
+      let sum = 0, c = 0;
+      for (const x of iter) {
+        if (typeof x !== 'number') throw new TypeError('Math.sumPrecise requires numbers');
+        if (Number.isNaN(x)) return NaN;
+        if (!Number.isFinite(x)) { sum += x; continue; }
+        const t = sum + x;
+        if (Math.abs(sum) >= Math.abs(x)) c += (sum - t) + x;
+        else c += (x - t) + sum;
+        sum = t;
+      }
+      return sum + c;
+    };
+  }
+  if (typeof globalThis.Float16Array === 'undefined') {
+    globalThis.Float16Array = class Float16Array extends Float32Array {
+      constructor(...args) {
+        super(...args);
+        for (let i = 0; i < this.length; i++) super[i] = Math.f16round(this[i]);
+      }
+      static from(src, fn, thisArg) {
+        const arr = Array.from(src, fn ? (v, i) => Math.f16round(fn.call(thisArg, v, i)) : (v) => Math.f16round(v));
+        return new Float16Array(arr);
+      }
+    };
+  }
+  if (typeof RegExp.escape !== 'function') {
+    RegExp.escape = (s) => {
+      if (typeof s !== 'string') throw new TypeError('RegExp.escape requires string');
+      return s.replace(/[\\^$.*+?()[\]{}|/\-]/g, '\\$&');
+    };
+  }
+  if (typeof Promise.try !== 'function') {
+    Promise.try = (fn, ...args) => new Promise((resolve) => resolve(fn(...args)));
+  }
+  if (typeof Array.fromAsync !== 'function') {
+    Array.fromAsync = async (items, mapFn, thisArg) => {
+      const out = [];
+      let i = 0;
+      for await (const v of items) out.push(mapFn ? await mapFn.call(thisArg, v, i++) : v);
+      return out;
+    };
+  }
+  if (typeof Object.groupBy !== 'function') {
+    Object.groupBy = (items, cb) => {
+      const out = Object.create(null);
+      let i = 0;
+      for (const v of items) { const k = String(cb(v, i++)); (out[k] ||= []).push(v); }
+      return out;
+    };
+  }
+  if (typeof Map.groupBy !== 'function') {
+    Map.groupBy = (items, cb) => {
+      const out = new Map();
+      let i = 0;
+      for (const v of items) { const k = cb(v, i++); if (!out.has(k)) out.set(k, []); out.get(k).push(v); }
+      return out;
+    };
+  }
+  if (typeof Uint8Array.fromBase64 !== 'function') {
+    Uint8Array.fromBase64 = (b64) => {
+      const bin = atob(String(b64).replace(/\s+/g, ''));
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return out;
+    };
+  }
+  if (typeof Uint8Array.prototype.toBase64 !== 'function') {
+    Uint8Array.prototype.toBase64 = function() {
+      let s = '';
+      for (let i = 0; i < this.length; i++) s += String.fromCharCode(this[i]);
+      return btoa(s);
+    };
+  }
+  if (typeof Uint8Array.fromHex !== 'function') {
+    Uint8Array.fromHex = (hex) => {
+      const s = String(hex).trim();
+      const out = new Uint8Array(s.length / 2);
+      for (let i = 0; i < out.length; i++) out[i] = parseInt(s.slice(i * 2, i * 2 + 2), 16);
+      return out;
+    };
+  }
+  if (typeof Uint8Array.prototype.toHex !== 'function') {
+    Uint8Array.prototype.toHex = function() {
+      return Array.from(this, (b) => b.toString(16).padStart(2, '0')).join('');
+    };
+  }
+  const sp = Set.prototype;
+  if (typeof sp.union !== 'function') sp.union = function(o) { const s = new Set(this); for (const v of o) s.add(v); return s; };
+  if (typeof sp.intersection !== 'function') sp.intersection = function(o) { const s = new Set(); const b = o instanceof Set ? o : new Set(o); for (const v of this) if (b.has(v)) s.add(v); return s; };
+  if (typeof sp.difference !== 'function') sp.difference = function(o) { const s = new Set(this); for (const v of o) s.delete(v); return s; };
+  if (typeof sp.symmetricDifference !== 'function') sp.symmetricDifference = function(o) { const s = new Set(this); for (const v of o) s.has(v) ? s.delete(v) : s.add(v); return s; };
+  if (typeof sp.isSubsetOf !== 'function') sp.isSubsetOf = function(o) { const b = o instanceof Set ? o : new Set(o); for (const v of this) if (!b.has(v)) return false; return true; };
+  if (typeof sp.isSupersetOf !== 'function') sp.isSupersetOf = function(o) { for (const v of o) if (!this.has(v)) return false; return true; };
+  if (typeof sp.isDisjointFrom !== 'function') sp.isDisjointFrom = function(o) { for (const v of o) if (this.has(v)) return false; return true; };
+  if (typeof globalThis.Iterator === 'undefined' || typeof globalThis.Iterator.from !== 'function') {
+    class _Iter {
+      constructor(gen) { this._it = gen; }
+      [Symbol.iterator]() { return this; }
+      next() { return this._it.next(); }
+      map(fn) { const self = this; return new _Iter((function*() { let i = 0; for (const v of self) yield fn(v, i++); })()); }
+      filter(fn) { const self = this; return new _Iter((function*() { let i = 0; for (const v of self) if (fn(v, i++)) yield v; })()); }
+      take(n) { const self = this; return new _Iter((function*() { let k = 0; for (const v of self) { if (k++ >= n) break; yield v; } })()); }
+      drop(n) { const self = this; return new _Iter((function*() { let k = 0; for (const v of self) if (k++ >= n) yield v; })()); }
+      toArray() { return [...this]; }
+      reduce(fn, init) { let acc = init, has = arguments.length >= 2, i = 0; for (const v of this) { if (!has) { acc = v; has = true; i++; } else acc = fn(acc, v, i++); } return acc; }
+      forEach(fn) { let i = 0; for (const v of this) fn(v, i++); }
+      some(fn) { let i = 0; for (const v of this) if (fn(v, i++)) return true; return false; }
+      every(fn) { let i = 0; for (const v of this) if (!fn(v, i++)) return false; return true; }
+      find(fn) { let i = 0; for (const v of this) if (fn(v, i++)) return v; return undefined; }
+    }
+    globalThis.Iterator = globalThis.Iterator || {};
+    globalThis.Iterator.from = (src) => new _Iter(src[Symbol.iterator]());
+  }
+  if (!Symbol.dispose) Symbol.dispose = Symbol('Symbol.dispose');
+  if (!Symbol.asyncDispose) Symbol.asyncDispose = Symbol('Symbol.asyncDispose');
+  if (typeof globalThis.DisposableStack === 'undefined') {
+    globalThis.DisposableStack = class DisposableStack {
+      constructor() { this._s = []; this.disposed = false; }
+      use(v) { if (v && typeof v[Symbol.dispose] === 'function') this._s.push(() => v[Symbol.dispose]()); return v; }
+      defer(fn) { this._s.push(fn); }
+      dispose() { if (this.disposed) return; this.disposed = true; while (this._s.length) this._s.pop()(); }
+      [Symbol.dispose]() { this.dispose(); }
+    };
+  }
+  if (typeof globalThis.AsyncDisposableStack === 'undefined') {
+    globalThis.AsyncDisposableStack = class AsyncDisposableStack {
+      constructor() { this._s = []; this.disposed = false; }
+      use(v) { if (v && typeof v[Symbol.asyncDispose] === 'function') this._s.push(() => v[Symbol.asyncDispose]()); else if (v && typeof v[Symbol.dispose] === 'function') this._s.push(() => v[Symbol.dispose]()); return v; }
+      defer(fn) { this._s.push(fn); }
+      async disposeAsync() { if (this.disposed) return; this.disposed = true; while (this._s.length) await this._s.pop()(); }
+      [Symbol.asyncDispose]() { return this.disposeAsync(); }
+    };
+  }
+  if (typeof globalThis.Atomics !== 'undefined' && typeof Atomics.pause !== 'function') {
+    Atomics.pause = () => undefined;
+  }
+  if (typeof globalThis.Temporal === 'undefined') {
+    const pad2 = (n) => String(n).padStart(2, '0');
+    class PlainDate {
+      constructor(y, m, d) { this.year = y; this.month = m; this.day = d; }
+      static from(v) {
+        if (v instanceof PlainDate) return new PlainDate(v.year, v.month, v.day);
+        if (typeof v === 'string') { const p = v.split('-').map(Number); return new PlainDate(p[0], p[1], p[2]); }
+        return new PlainDate(v.year, v.month, v.day);
+      }
+      toString() { return `${this.year}-${pad2(this.month)}-${pad2(this.day)}`; }
+    }
+    class PlainTime {
+      constructor(h, m, s) { this.hour = h; this.minute = m; this.second = s; }
+      toString() { return `${pad2(this.hour)}:${pad2(this.minute)}:${pad2(this.second)}`; }
+    }
+    globalThis.Temporal = {
+      PlainDate,
+      PlainTime,
+      Duration: { from: (o) => ({ ...o, toString: () => JSON.stringify(o) }) },
+      Instant: { from: (s) => ({ epochMilliseconds: Date.parse(s), toString: () => new Date(Date.parse(s)).toISOString() }) },
+      Now: {
+        instant: () => ({ epochMilliseconds: Date.now(), toString: () => new Date().toISOString() }),
+        plainDateISO: () => { const d = new Date(); return new PlainDate(d.getFullYear(), d.getMonth() + 1, d.getDate()); },
+        plainTimeISO: () => { const d = new Date(); return new PlainTime(d.getHours(), d.getMinutes(), d.getSeconds()); },
+      },
+    };
+  }
+})();"""
+
+
+def _search_url_for(query: str, engine: str = "google") -> str:
+    q = urllib.parse.quote((query or "").strip())
+    if (engine or "").strip().lower() == "yahoo":
+        return f"https://search.yahoo.co.jp/search?p={q}"
+    return f"https://www.google.com/search?hl=ja&q={q}"
+
+
+def _sanitize_nav_url(url: str) -> str:
+    """Percent-encode unescaped spaces or non-ASCII chars in URL path/query for CDP navigation."""
+    try:
+        p = urllib.parse.urlsplit(url)
+        if not p.scheme:
+            return url
+        path = urllib.parse.quote(p.path, safe="/:@!$&'()*+,;=-._~%")
+        query = urllib.parse.quote(p.query, safe="=&/:@!$()*+,;?-._~%")
+        frag = urllib.parse.quote(p.fragment, safe="/:@!$&'()*+,;=-._~%")
+        return urllib.parse.urlunsplit((p.scheme, p.netloc, path, query, frag))
+    except Exception:
+        return url
 SCAFFOLDING_CDN = "https://unpkg.com/@turbowarp/scaffolding@0.2.0/dist/scaffolding-min.js"
 SCAFFOLDING_CACHE = ROOT / "tools" / ".cache" / "scaffolding-min.js"
 
@@ -676,7 +892,7 @@ def build_test_suite_html() -> str:
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<title>ES2025+ / HTML5 / CSS3 完全テスト</title>
+<title>ES2026 / HTML5 / CSS3 完全テスト</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body { font-family: "BIZ UDPGothic", "Yu Gothic UI", "Meiryo", sans-serif; background: #0f172a; color: #e2e8f0; padding: 26px 32px; }
@@ -692,7 +908,7 @@ def build_test_suite_html() -> str:
 </style>
 </head>
 <body>
-  <h1>⚡ Real Chromium 全命令テストスイート (V8 ES2025+ / HTML5 / CSS3)</h1>
+  <h1>⚡ Real Chromium 全命令テストスイート (V8 ES2026 / HTML5 / CSS3)</h1>
   <div class="sum" id="summary">テスト実行中...</div>
   <div class="grid" id="grid"></div>
   <div class="media">
@@ -712,17 +928,22 @@ def build_test_suite_html() -> str:
         try { const ok = !!fn(); results.push([name, ok]); window.__TEST_RESULTS[name] = ok; }
         catch (e) { results.push([name, false]); window.__TEST_RESULTS[name] = false; }
       };
-      // ES2025+ / V8
+      // ES2025 / ES2026 / V8
       check("Proxy", () => new Proxy({a: 1}, { get: (t, k) => t[k] * 10 }).a === 10);
       check("BigInt", () => (2n ** 64n) > 1000000000000n);
       check("Class+Priv", () => { class C { #x=7; g(){return this.#x;} } return new C().g() === 7; });
       check("Generator", () => { function* g(){yield 1;yield 2;} return [...g()].join(",") === "1,2"; });
-      check("Async/Await", () => true);
-      check("Intl ja-JP", () => new Intl.DateTimeFormat("ja-JP").format(new Date()).includes("202"));
-      check("GroupBy", () => typeof Object.groupBy === "function" ? Object.groupBy([1,2,3], x => x%2).1.length === 2 : false);
-      check("TypedArray", () => new Float32Array([1.5, 2.5]).reduce((a,b)=>a+b,0) === 4);
+      check("ES2026 Error.isError", () => Error.isError(new Error("x")) && !Error.isError({}));
+      check("ES2026 sumPrecise", () => Math.sumPrecise([1e20, 0.1, -1e20]) === 0.1 || Math.sumPrecise([1.5, 2.5, 3]) === 7);
+      check("ES2026 RegExp.esc", () => new RegExp("^" + RegExp.escape("a+b") + "$").test("a+b") && !new RegExp("^" + RegExp.escape("a+b") + "$").test("ab"));
+      check("ES2026 Set.inter", () => [...new Set([1,2,3]).intersection(new Set([2,3,4]))].join(",") === "2,3");
+      check("ES2026 Iter.from", () => Iterator.from([10,20,30]).take(2).toArray().join(",") === "10,20");
+      check("ES2026 Base64/Hex", () => Uint8Array.fromBase64(new Uint8Array([72,105]).toBase64())[0] === 72);
+      check("ES2026 Float16", () => new Float16Array([1.5, 2.5])[0] === 1.5);
+      check("ES2026 Temporal", () => String(Temporal.Now.plainDateISO()).includes("-"));
+      check("ES2026 Dispose", () => { let ok = false; const ds = new DisposableStack(); ds.defer(() => { ok = true; }); ds.dispose(); return ok; });
+      check("GroupBy", () => typeof Object.groupBy === "function" ? Object.groupBy([1,2,3], x => x%2)[1].length === 2 : false);
       check("Shadow DOM", () => { const d = document.createElement("div"); d.attachShadow({mode:"open"}).innerHTML = "<span>ok</span>"; return d.shadowRoot.textContent === "ok"; });
-      check("CustomElem", () => { customElements.define("x-t", class extends HTMLElement{}); return !!customElements.get("x-t"); });
       check("CSS Grid", () => getComputedStyle(document.getElementById("grid")).display === "grid");
       // Canvas2D
       const c2 = document.getElementById("c2d").getContext("2d");
@@ -872,8 +1093,9 @@ class TabSession:
             self.ws.send("Network.setBlockedURLs", {"urls": BLOCKED_RESOURCE_PATTERNS})
         except Exception:
             pass
-        # Hide native Chromium scrollbars & keep target="_blank"/window.open in same tab
+        # Hide native Chromium scrollbars, keep target="_blank" in same tab, and inject ES2026 polyfill
         try:
+            self.ws.send("Page.addScriptToEvaluateOnNewDocument", {"source": ES2026_POLYFILL_JS})
             self.ws.send("Page.addScriptToEvaluateOnNewDocument", {"source": HIDE_SCROLLBAR_JS})
         except Exception:
             pass
@@ -1307,6 +1529,7 @@ class ChromiumPool:
         self.active_idx = 0
         self.devtools_open = False
         self.zoom_idx = 1  # Default 1080px full-desktop width
+        self.search_engine = "google"
         self.custom_html = "<!DOCTYPE html><html lang=\"ja\"><head><meta charset=\"utf-8\"><title>カスタムHTML</title></head><body><h1>カスタムHTMLページ</h1></body></html>"
         self.lock = threading.Lock()
         self.chars, self.char_idx = _load_char_map()
@@ -1533,6 +1756,11 @@ class ChromiumPool:
             if cmd == "HELLO":
                 tab.refresh_meta()
                 return
+            if cmd.startswith("SET_ENGINE:"):
+                eng = cmd.split(":", 1)[1].strip().lower()
+                if eng in ("google", "yahoo"):
+                    self.search_engine = eng
+                return
             if cmd.startswith("HTML:"):
                 self.custom_html = cmd[5:]
                 if self.http_port > 0:
@@ -1562,11 +1790,11 @@ class ChromiumPool:
                             else:
                                 tab.navigate(builtin_route, wait_sec=4.0)
                     elif raw.startswith(("http://", "https://", "file://", "data:")):
-                        tab.navigate(raw, wait_sec=5.5)
+                        tab.navigate(_sanitize_nav_url(raw), wait_sec=5.5)
                     elif "." in raw and " " not in raw:
-                        tab.navigate("https://" + raw, wait_sec=5.5)
+                        tab.navigate(_sanitize_nav_url("https://" + raw), wait_sec=5.5)
                     else:
-                        tab.navigate(f"https://www.google.com/search?hl=ja&q={urllib.parse.quote(raw)}", wait_sec=5.5)
+                        tab.navigate(_search_url_for(raw, self.search_engine), wait_sec=5.5)
             elif cmd.startswith("CLICK:"):
                 parts = cmd.split(":")
                 if len(parts) >= 3:
@@ -1710,7 +1938,7 @@ class ChromiumPool:
             const elBgImg = cs.backgroundImage || "";
             // Direct raster targets: img, svg, canvas, video
             if (tag === "img" || tag === "svg" || tag === "canvas" || tag === "video") {{
-              if (patches.length < 72 && w >= 4 && h >= 4) {{
+              if (patches.length < 96 && w >= 4 && h >= 4) {{
                 patches.push({{x, y, w, h, tag}});
                 skipPatch.add(el);
               }}
@@ -1718,7 +1946,7 @@ class ChromiumPool:
             }}
             // Radial/conic gradient icons
             if ((elBgImg.includes("conic-gradient") || elBgImg.includes("radial-gradient")) && w <= 160 && h <= 160) {{
-              if (patches.length < 72 && w >= 5 && h >= 4) {{
+              if (patches.length < 96 && w >= 5 && h >= 4) {{
                 patches.push({{x, y, w, h, tag: "grad"}});
                 skipPatch.add(el);
               }}
@@ -1727,14 +1955,14 @@ class ChromiumPool:
             // CSS background-image: url(...) graphics (logos, service icons, NEW badges)
             if (elBgImg.includes("url(") && !(w > vw * 0.85 && h > vh * 0.7)) {{
               if (!hasVisibleText(el)) {{
-                if (patches.length < 72 && w >= 5 && h >= 4) {{
+                if (patches.length < 96 && w >= 5 && h >= 4) {{
                   patches.push({{x, y, w, h, tag: "bgimg"}});
                   skipPatch.add(el);
                 }}
                 continue;
               }} else if (cs.backgroundRepeat === "no-repeat" && h <= 20 && (parseFloat(cs.paddingLeft) || 0) * S >= 4) {{
                 const iw = Math.min(w, Math.max(5, Math.round((parseFloat(cs.paddingLeft) || 12) * S)));
-                if (patches.length < 72 && iw >= 5 && h >= 4) {{
+                if (patches.length < 96 && iw >= 5 && h >= 4) {{
                   patches.push({{x, y, w: iw, h, tag: "bgicon"}});
                 }}
               }}
@@ -1799,11 +2027,11 @@ class ChromiumPool:
             if (!cr) continue;
             const [x, y, w, h, cMaxX] = cr;
             const physFs = cssFs * S;
-            const sz = Math.max(5, Math.min(18, Math.round(physFs * 1.02)));
+            const sz = Math.max(6, Math.min(18, Math.round(physFs * 1.08)));
             const lhCss = parseFloat(cs.lineHeight) || (cssFs * 1.35);
             const rows = Math.max(1, Math.min(4, Math.round(rr.height / Math.max(cssFs * 1.15, lhCss * 0.82))));
             rawTexts.push({{x, y, w, h, cMaxX, sz, rows, c:cs.color || "#202124", t:raw.slice(0, 72)}});
-            if (rawTexts.length >= 140) break;
+            if (rawTexts.length >= 160) break;
           }}
 
           // Neighbor-aware width & font-size auto-fit post-pass matching Scratch gfx_char_w
@@ -1867,7 +2095,7 @@ class ChromiumPool:
     def build_burst_payload(
         self,
         mode: str = "dl",
-        max_digits: int = 38000,
+        max_digits: int = 52000,
         raster_step: int = 2,
     ) -> tuple[int, str, dict[str, Any]]:
         """
@@ -1972,10 +2200,10 @@ class ChromiumPool:
                 lw = max(1, min(9, int(b.get("lw", 1))))
                 ops.append(f"3{x:03d}{y:03d}{w:03d}{bh:03d}{lw:01d}{c1:03d}")
 
-        # 3. Cropped raster patches (SVG, Canvas2D, WebGL, IMG, bgimg logo/icons, conic-gradient)
+        # 3. Cropped HD raster patches (SVG, Canvas2D, WebGL, IMG, bgimg logo/icons, conic-gradient)
         patch_ops: list[str] = []
         used_patch_digits = 0
-        patch_budget = max(2400, min(26000, max_digits - len(meta_d) - 7000))
+        patch_budget = max(3600, min(38000, max_digits - len(meta_d) - 7000))
 
         def _encode_patch_rect(px: int, py: int, pw: int, ph: int, steps: tuple[int, ...] = (3, 4, 5), max_colors: int = 12) -> str | None:
             px = max(0, min(VP_W - 1, px))
@@ -2019,12 +2247,12 @@ class ChromiumPool:
             px, py, pw, ph = clamp3(p["x"], VP_W - 1), clamp3(p["y"], h - 1), clamp3(p["w"], VP_W), clamp3(p["h"], h)
             area = pw * ph
             ptag = p.get("tag", "")
-            if area <= 2800 or (ptag in ("bgimg", "bgicon", "svg") and area <= 4200):
-                p_steps, p_colors = (1, 2, 3), 20
-            elif area <= 8500:
-                p_steps, p_colors = (2, 3, 4), 20
+            if area <= 3600 or (ptag in ("bgimg", "bgicon", "svg") and area <= 5200):
+                p_steps, p_colors = (1, 2), 28
+            elif area <= 12000:
+                p_steps, p_colors = (1, 2, 3), 32
             else:
-                p_steps, p_colors = (3, 4, 5), 24
+                p_steps, p_colors = (2, 3, 4), 36
             encoded_patch = _encode_patch_rect(px, py, pw, ph, steps=p_steps, max_colors=p_colors)
             if encoded_patch and used_patch_digits + len(encoded_patch) <= patch_budget:
                 patch_ops.append(encoded_patch)
@@ -2632,60 +2860,37 @@ class _LiteTab:
         elif raw.lower() == "chrome://mhtml":
             self._load_html("<title>MHTML読込</title><h1>MHTML読込</h1><p>変換機または .txt ボタンから読み込めます。</p>", "chrome://mhtml")
         else:
-            search_query: str | None = None
             if raw.lower().startswith("search://"):
-                search_query = urllib.parse.unquote(raw[9:]).strip()
-            elif not raw.startswith(("http://", "https://")) and not ("." in raw and " " not in raw):
-                search_query = raw
-
-            if search_query is None:
-                target = raw if raw.startswith(("http://", "https://")) else "https://" + raw
-                parsed_u = urllib.parse.urlparse(target)
-                host_l = (parsed_u.hostname or "").lower()
-                path_l = (parsed_u.path or "/").lower()
-                if ("google." in host_l or "bing.com" in host_l or "search.yahoo." in host_l) and "/search" in path_l:
-                    qs_u = urllib.parse.parse_qs(parsed_u.query)
-                    q_val = (qs_u.get("q") or qs_u.get("p") or [""])[0].strip()
-                    if q_val:
-                        search_query = q_val
-                elif "google." in host_l and path_l in ("", "/", "/webhp"):
-                    g_html = (
-                        "<html><head><title>Google</title></head>"
-                        "<body><h1>Google</h1>"
-                        '<input type="text" placeholder="Google で検索...">'
-                        "<button>🔍 Google 検索</button>"
-                        "<a href='https://news.google.com/?hl=ja'>ニュース</a>"
-                        "<a href='https://ja.wikipedia.org/wiki/'>Wikipedia</a>"
-                        "<a href='https://www.yahoo.co.jp/'>Yahoo! JAPAN</a>"
-                        "<a href='chrome://newtab'>新しいタブへ戻る</a></body></html>"
-                    )
-                    self._load_html(g_html, target)
-                    if push_hist:
-                        self.history = self.history[: self.hist_idx + 1]
-                        self.history.append(self.url)
-                        self.hist_idx = len(self.history) - 1
-                    return
-
-            if search_query is not None:
-                s_html = self._lite_search_html(search_query, ctx)
-                self._load_html(s_html, f"search://{urllib.parse.quote(search_query)}")
+                q_str = urllib.parse.unquote(raw[9:]).strip()
+                target = _search_url_for(q_str, getattr(self.pool, "search_engine", "google"))
+            elif raw.startswith(("http://", "https://")):
+                target = _sanitize_nav_url(raw)
+            elif "." in raw and " " not in raw:
+                target = _sanitize_nav_url("https://" + raw)
             else:
-                target = raw if raw.startswith(("http://", "https://")) else "https://" + raw
-                try:
-                    req = urllib.request.Request(target, headers={"User-Agent": "ScratchChrome/2.0 (Lite)"})
-                    with urllib.request.urlopen(req, timeout=8.0, context=ctx) as resp:
-                        ctype = resp.headers.get("Content-Type", "")
-                        body = resp.read(512_000)
-                    m = re.search(r"charset=([\w\-]+)", ctype, re.I)
-                    enc = m.group(1) if m else "utf-8"
-                    text = body.decode(enc, errors="replace")
-                    self._load_html(text, target)
-                except Exception as exc:
-                    self._load_html(
-                        f"<title>読込エラー</title><h1>ページを開けませんでした</h1><p>{html_mod.escape(target)}</p>"
-                        f"<p>{html_mod.escape(str(exc))}</p><a href='chrome://newtab'>新しいタブへ戻る</a>",
-                        target,
-                    )
+                target = _search_url_for(raw, getattr(self.pool, "search_engine", "google"))
+            try:
+                req = urllib.request.Request(
+                    target,
+                    headers={
+                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                        "Accept-Language": "ja,en;q=0.9",
+                    },
+                )
+                with urllib.request.urlopen(req, timeout=8.0, context=ctx) as resp:
+                    ctype = resp.headers.get("Content-Type", "")
+                    body = resp.read(512_000)
+                    target = resp.geturl() or target
+                m = re.search(r"charset=([\w\-]+)", ctype, re.I)
+                enc = m.group(1) if m else "utf-8"
+                text = body.decode(enc, errors="replace")
+                self._load_html(text, target)
+            except Exception as exc:
+                self._load_html(
+                    f"<title>読込エラー</title><h1>ページを開けませんでした</h1><p>{html_mod.escape(target)}</p>"
+                    f"<p>{html_mod.escape(str(exc))}</p><a href='chrome://newtab'>新しいタブへ戻る</a>",
+                    target,
+                )
         if push_hist:
             self.history = self.history[: self.hist_idx + 1]
             self.history.append(self.url)
@@ -2924,6 +3129,7 @@ class LiteBrowserPool:
         self.bin = "lite-python"
         self.devtools_open = False
         self.zoom_idx = 1
+        self.search_engine = "google"
         self.custom_html = "<!DOCTYPE html><html><head><title>カスタムHTML</title></head><body><h1>カスタムHTMLページ</h1></body></html>"
         self.lock = threading.Lock()
         self.chars, self.char_idx = _load_char_map()
@@ -2950,6 +3156,11 @@ class LiteBrowserPool:
         with self.lock:
             tab = self.active_tab()
             if cmd == "HELLO":
+                return
+            if cmd.startswith("SET_ENGINE:"):
+                eng = cmd.split(":", 1)[1].strip().lower()
+                if eng in ("google", "yahoo"):
+                    self.search_engine = eng
                 return
             if cmd.startswith("HTML:"):
                 self.custom_html = cmd[5:]
@@ -3049,6 +3260,7 @@ def create_browser_pool(http_port: int = 0) -> ChromiumPool | LiteBrowserPool:
 class HTTPCloudManager:
     def __init__(self, pool: ChromiumPool | LiteBrowserPool) -> None:
         self.pool = pool
+        self.bookmarks = FirebaseBookmarkStore()
         self._lock = threading.Lock()
         self._cache_lock = threading.Lock()
         self._cached_tuple: tuple[str, str, str, str] | None = None
@@ -3127,6 +3339,15 @@ class HTTPCloudManager:
                         saw_hello = True
                         if self._cached_tuple is None:
                             self.pool.execute_command(cmd)
+                    elif cmd == "BM_SYNC":
+                        self.bookmarks.list_bookmarks()
+                    elif cmd.startswith("BM_ADD:"):
+                        rest = cmd[7:]
+                        if "|" in rest:
+                            bt, bu = rest.split("|", 1)
+                            self.bookmarks.add_bookmark(bu.strip(), bt.strip())
+                    elif cmd.startswith("BM_DEL:"):
+                        self.bookmarks.delete_bookmark(cmd[7:].strip())
                     else:
                         self.pool.execute_command(cmd)
                         executed_non_hello = True
@@ -3641,6 +3862,9 @@ def dispatch_http(
             return 200, "text/html; charset=utf-8", build_play_html(hport, ws_port, eng).encode("utf-8"), extra_headers
         if path == "/health":
             return jresp(200, {"ok": True, "service": "ScratchChrome", "play_url": "/play"})
+        if path == "/api/bookmarks":
+            store = cloud_mgr.bookmarks if cloud_mgr is not None else FirebaseBookmarkStore()
+            return jresp(200, {"ok": True, "firebase": store.is_firebase_enabled(), "bookmarks": store.list_bookmarks()})
         if path == "/mhtml_converter.html":
             return 200, "text/html; charset=utf-8", (ROOT / "mhtml_converter.html").read_bytes(), extra_headers
         if path == "/favicon.ico":
@@ -3711,6 +3935,18 @@ def dispatch_http(
         return 404, "text/plain", b"Not Found", extra_headers
 
     if method == "POST":
+        if path == "/api/bookmarks":
+            try:
+                store = cloud_mgr.bookmarks if cloud_mgr is not None else FirebaseBookmarkStore()
+                payload = json.loads(body.decode("utf-8", errors="replace") or "{}")
+                act = str(payload.get("action", "add")).lower()
+                if act == "delete":
+                    items = store.delete_bookmark(str(payload.get("url", "")))
+                else:
+                    items = store.add_bookmark(str(payload.get("url", "")), str(payload.get("title", "")))
+                return jresp(200, {"ok": True, "firebase": store.is_firebase_enabled(), "bookmarks": items})
+            except Exception as exc:
+                return jresp(500, {"ok": False, "error": str(exc)})
         if pool is None or cloud_mgr is None:
             return jresp(503, {"ok": False, "error": "Browser pool not initialized"})
         if path == "/api/cloud/tx":

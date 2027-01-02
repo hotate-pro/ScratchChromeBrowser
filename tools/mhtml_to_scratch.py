@@ -110,6 +110,52 @@ def _image_bytes_to_data_px(img_bytes: bytes, w: int = 32, h: int = 20) -> tuple
         return None
 
 
+def _image_bytes_to_data_rle(
+    img_bytes: bytes,
+    w: int = 56,
+    h: int = 40,
+    max_colors: int = 32,
+) -> tuple[str, int, int] | None:
+    """Encode image to high-detail `data:image/rle,WxH;#rgb,...;LENxIDX,...` decoded natively in Scratch."""
+    try:
+        im = Image.open(io.BytesIO(img_bytes)).convert("RGBA")
+        bg = Image.new("RGBA", im.size, (255, 255, 255, 255))
+        bg.alpha_composite(im)
+        rgb = bg.convert("RGB")
+        iw, ih = rgb.size
+        if iw <= 0 or ih <= 0:
+            return None
+        scale = min(w / iw, h / ih)
+        nw = max(4, min(w, int(round(iw * scale))))
+        nh = max(4, min(h, int(round(ih * scale))))
+        small = rgb.resize((nw, nh), Image.Resampling.LANCZOS)
+        q = small.quantize(colors=max(2, min(64, max_colors)), method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE)
+        qpal = q.getpalette() or [255, 255, 255]
+        qpx = q.load()
+        used: dict[int, int] = {}
+        pal_hex: list[str] = []
+        runs: list[str] = []
+        for py in range(nh):
+            px = 0
+            while px < nw:
+                ri = qpx[px, py]
+                if ri not in used:
+                    used[ri] = len(pal_hex) + 1
+                    pal_hex.append(_rgb_to_hex3(qpal[ri * 3], qpal[ri * 3 + 1], qpal[ri * 3 + 2]))
+                ci = used[ri]
+                run = 1
+                while px + run < nw and qpx[px + run, py] == ri:
+                    run += 1
+                runs.append(f"{run}x{ci}")
+                px += run
+        uri = f"data:image/rle,{nw}x{nh};" + ",".join(pal_hex) + ";" + ",".join(runs)
+        disp_w = min(240, max(48, nw * 3))
+        disp_h = min(160, max(36, nh * 3))
+        return uri, disp_w, disp_h
+    except Exception:
+        return None
+
+
 def _unwrap_media_blocks(css: str) -> str:
     """Keep inner rules of screen/all @media blocks and strip @font-face/@keyframes."""
     css = re.sub(r"/\*.*?\*/", "", css, flags=re.S)

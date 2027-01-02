@@ -20,13 +20,14 @@ from typing import Iterable
 from PIL import Image, ImageDraw, ImageFont
 
 FONT_CANDIDATES = [
-    r"C:\Windows\Fonts\BIZ-UDGothicB.ttc",
-    r"C:\Windows\Fonts\YuGothB.ttc",
-    r"C:\Windows\Fonts\meiryob.ttc",
     r"C:\Windows\Fonts\BIZ-UDGothicR.ttc",
     r"C:\Windows\Fonts\YuGothM.ttc",
     r"C:\Windows\Fonts\meiryo.ttc",
+    r"C:\Windows\Fonts\BIZ-UDGothicB.ttc",
+    r"C:\Windows\Fonts\YuGothB.ttc",
+    r"C:\Windows\Fonts\meiryob.ttc",
     r"C:\Windows\Fonts\msgothic.ttc",
+    str(pathlib.Path(__file__).resolve().parent.parent / "fonts" / "NotoSansJP-Regular.otf"),
 ]
 
 
@@ -47,18 +48,44 @@ def _png_bytes(img: Image.Image) -> bytes:
     return buf.getvalue()
 
 
-def render_glyph_png(ch: str, font: ImageFont.FreeTypeFont | ImageFont.ImageFont, size: int = 24) -> bytes:
-    # Draw onto grayscale alpha mask first for crisp antialiasing
-    mask = Image.new("L", (size, size), 0)
-    d = ImageDraw.Draw(mask)
+def render_glyph_png(ch: str, font: ImageFont.FreeTypeFont | ImageFont.ImageFont, size: int = 36) -> bytes:
+    # Draw onto grayscale alpha mask first for crisp HD antialiasing
     if ch == " " or ch == "\u3000":
         return _png_bytes(Image.new("RGBA", (size, size), (0, 0, 0, 0)))
 
-    # Crisp vector-drawn monochrome icons for symbols/emojis missing from BIZ-UDGothicR
+    # Crisp vector-drawn monochrome icons (authored in 24x24 space, upscaled cleanly to `size`x`size`)
+    icon_mask = Image.new("L", (24, 24), 0)
+    d = ImageDraw.Draw(icon_mask)
     icon_drawn = True
     if ch == "↻":
         d.arc((4, 4, 20, 20), 40, 320, fill=255, width=3)
         d.polygon([(19, 3), (22, 10), (14, 9)], fill=255)
+    elif ch == "🔄":
+        d.arc((4, 4, 20, 20), 25, 165, fill=255, width=3)
+        d.arc((4, 4, 20, 20), 205, 345, fill=255, width=3)
+        d.polygon([(19, 4), (22, 11), (15, 10)], fill=255)
+        d.polygon([(5, 20), (2, 13), (9, 14)], fill=255)
+    elif ch == "◐":
+        d.ellipse((4, 4, 20, 20), outline=255, width=2)
+        d.pieslice((4, 4, 20, 20), 90, 270, fill=255)
+    elif ch == "◓":
+        d.ellipse((4, 4, 20, 20), outline=255, width=2)
+        d.pieslice((4, 4, 20, 20), 180, 360, fill=255)
+    elif ch == "◑":
+        d.ellipse((4, 4, 20, 20), outline=255, width=2)
+        d.pieslice((4, 4, 20, 20), 270, 90, fill=255)
+    elif ch == "◒":
+        d.ellipse((4, 4, 20, 20), outline=255, width=2)
+        d.pieslice((4, 4, 20, 20), 0, 180, fill=255)
+    elif ch == "📑":
+        d.rectangle((5, 3, 19, 21), outline=255, width=2)
+        d.polygon([(9, 3), (15, 3), (15, 13), (12, 10), (9, 13)], fill=255)
+    elif ch == "🗑":
+        d.line((5, 6, 19, 6), fill=255, width=2)
+        d.rectangle((9, 3, 15, 6), outline=255, width=2)
+        d.rectangle((6, 6, 18, 21), outline=255, width=2)
+        d.line((10, 9, 10, 18), fill=255, width=2)
+        d.line((14, 9, 14, 18), fill=255, width=2)
     elif ch == "🔍":
         d.ellipse((4, 4, 15, 15), outline=255, width=3)
         d.line((14, 14, 20, 20), fill=255, width=3)
@@ -138,20 +165,24 @@ def render_glyph_png(ch: str, font: ImageFont.FreeTypeFont | ImageFont.ImageFont
     else:
         icon_drawn = False
 
-    if not icon_drawn:
+    if icon_drawn:
+        mask = icon_mask.resize((size, size), Image.Resampling.LANCZOS) if size != 24 else icon_mask
+    else:
+        mask = Image.new("L", (size, size), 0)
+        dm = ImageDraw.Draw(mask)
         try:
-            bbox = d.textbbox((0, 0), ch, font=font)
+            bbox = dm.textbbox((0, 0), ch, font=font)
             tw = bbox[2] - bbox[0]
             th = bbox[3] - bbox[1]
-            # Always center horizontally so Scratch rotationCenterX=12 aligns identically for ASCII & CJK!
+            # Always center horizontally so Scratch rotationCenterX=size//2 aligns identically for ASCII & CJK!
             tx = (size - tw) // 2 - bbox[0]
             ty = (size - th) // 2 - bbox[1]
-            d.text((tx, ty), ch, fill=255, font=font)
+            dm.text((tx, ty), ch, fill=255, font=font)
         except Exception:
-            d.rectangle((4, 4, size - 5, size - 5), outline=255, width=2)
+            dm.rectangle((5, 5, size - 6, size - 6), outline=255, width=2)
 
-    # Contrast-sharpen alpha curve so glyphs render crisp ("くっきり") on Scratch stage
-    sharp_mask = mask.point(lambda a: 0 if a < 28 else min(255, int(((a / 255.0) ** 0.62) * 255)))
+    # Refined contrast-sharpening alpha curve: keeps every fine stroke distinct without blotting dense kanji
+    sharp_mask = mask.point(lambda a: 0 if a < 22 else min(255, int(((a / 255.0) ** 0.72) * 255)))
 
     # Pure red RGB with alpha mask so Scratch color/brightness/ghost effects tint cleanly
     rgba = Image.new("RGBA", (size, size), (255, 0, 0, 0))
@@ -348,8 +379,10 @@ def generate_all_assets(chars: Iterable[str]) -> tuple[list[tuple[str, bytes, in
     """
     Returns (glyph_costumes, image_costumes) where each item is
     (costume_name, png_bytes, cx, cy, bitmap_res).
+    Glyphs are rendered at 36x36 Retina (bitmapResolution=2 -> 18x18 Scratch units)
+    using crisp Regular/Medium fonts for razor-sharp 1-char-at-a-time readability.
     """
-    fonts = load_multilang_fonts(20)
+    fonts = load_multilang_fonts(30)
     font = fonts["jp"]
     glyphs: list[tuple[str, bytes, int, int, int]] = []
     seen: set[str] = set()
@@ -358,9 +391,9 @@ def generate_all_assets(chars: Iterable[str]) -> tuple[list[tuple[str, bytes, in
             continue
         seen.add(ch)
         chosen_font = _pick_font_for_char(ch, fonts, font)
-        data = render_glyph_png(ch, chosen_font, size=24)
-        glyphs.append((f"g_{ch}", data, 12, 12, 2))
-    glyphs.append(("g_unknown", render_glyph_png("□", font, size=24), 12, 12, 2))
+        data = render_glyph_png(ch, chosen_font, size=36)
+        glyphs.append((f"g_{ch}", data, 18, 18, 2))
+    glyphs.append(("g_unknown", render_glyph_png("□", font, size=36), 18, 18, 2))
 
     images: list[tuple[str, bytes, int, int, int]] = [
         ("px", make_pixel_png(), 1, 1, 1),

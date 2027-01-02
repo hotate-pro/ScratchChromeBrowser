@@ -57,13 +57,14 @@ from chromium_server import (
     encode_char_map_digits,
     make_http_handler,
 )
-from mhtml_to_scratch import _image_bytes_to_data_px
+from mhtml_to_scratch import _image_bytes_to_data_px, _image_bytes_to_data_rle
+from firebase_bookmarks import FirebaseBookmarkStore
 
 # Exact 5 burst data channel variable names (without "☁ " prefix for scratchattach)
 DATA_CHANNELS = ("PAL", "META", "FRAME", "C4", "C5")
 CHUNK_PAYLOAD_DIGITS = 255  # '1' guard + 255 payload = 256 digits (100% of Scratch cap!)
 BURST_PAYLOAD_DIGITS = CHUNK_PAYLOAD_DIGITS * len(DATA_CHANNELS)  # 1,275 digits/burst
-PING_REANNOUNCE_INTERVAL = 30.0
+PING_REANNOUNCE_INTERVAL = float(os.environ.get("PING_REANNOUNCE_INTERVAL", "180"))
 PING_TOGGLE_DELAY = 0.15
 STARTUP_CATCHUP_MAX_AGE_MS = 30_000
 STARTUP_CATCHUP_FUTURE_SKEW_MS = 5_000
@@ -651,22 +652,24 @@ def _sanitize_inline_style(raw_style: str) -> str:
     return ";".join(out)
 
 
-def _fetch_image_data_px(img_url: str, ctx: ssl.SSLContext, ua: str, max_w: int = 18, max_h: int = 16) -> tuple[str, int, int] | None:
+def _fetch_image_data_px(img_url: str, ctx: ssl.SSLContext, ua: str, max_w: int = 52, max_h: int = 36) -> tuple[str, int, int] | None:
     try:
         req = urllib.request.Request(img_url, headers={"User-Agent": ua, "Accept": "image/*,*/*;q=0.8"})
         with urllib.request.urlopen(req, timeout=8, context=ctx) as resp:
             ctype = (resp.headers.get("Content-Type") or "").lower()
             if "svg" in ctype or "gif" in ctype and img_url.lower().endswith(".gif") and "spacer" in img_url.lower():
                 return None
-            raw = resp.read(1_500_000)
-        res = _image_bytes_to_data_px(raw, w=max_w, h=max_h)
+            raw = resp.read(2_000_000)
+        res = _image_bytes_to_data_rle(raw, w=max_w, h=max_h, max_colors=28)
+        if not res:
+            res = _image_bytes_to_data_px(raw, w=min(24, max_w), h=min(18, max_h))
         if not res:
             return None
         uri, dw, dh = res
-        # Scale up nicely for Scratch viewport display while keeping aspect ratio
-        if dw < 50 and dh < 50:
-            dw = min(130, dw * 2)
-            dh = min(120, dh * 2)
+        # Scale nicely for clear visibility inside the 480x360 Scratch viewport
+        scale = 2 if max(dw, dh) <= 72 else 1
+        dw = min(220, dw * scale)
+        dh = min(150, dh * scale)
         return uri, dw, dh
     except Exception:
         return None
@@ -1366,13 +1369,13 @@ class _CompactHTMLParser(html.parser.HTMLParser):
             return html_str
         n_imgs = len(queue)
         if n_imgs <= 2:
-            mw, mh = 16, 12
+            mw, mh = 56, 40
         elif n_imgs <= 6:
-            mw, mh = 12, 10
+            mw, mh = 44, 32
         elif n_imgs <= 14:
-            mw, mh = 10, 8
+            mw, mh = 34, 24
         else:
-            mw, mh = 8, 6
+            mw, mh = 26, 20
 
         def _call_fetcher(url_item: str) -> tuple[str, int, int] | None:
             try:
@@ -1488,19 +1491,24 @@ class CompactHTMLFetcher:
         self._cache: dict[tuple[str, int], tuple[float, tuple[str, str, str, str]]] = {}
         self._cache_lock = threading.Lock()
 
-    def fetch_compact_html_with_raw(self, query_or_url: str, max_chars: int = 18000) -> tuple[str, str, str, str]:
+    def fetch_compact_html_with_raw(
+        self,
+        query_or_url: str,
+        max_chars: int = 18000,
+        search_engine: str = "google",
+    ) -> tuple[str, str, str, str]:
         """Returns `(resolved_url, title, compact_html, raw_html)` with 30s in-memory cache."""
         raw = (query_or_url or "").strip()
         if not raw:
             empty_h = "<html><head><title>新しいタブ</title></head><body><h1>新しいタブ</h1></body></html>"
             return "chrome://newtab", "新しいタブ", empty_h, empty_h
-        cache_key = (raw, max_chars)
+        cache_key = (raw, max_chars, search_engine)
         now = time.monotonic()
         with self._cache_lock:
             hit = self._cache.get(cache_key)
             if hit and now - hit[0] < self._cache_ttl:
                 return hit[1]
-        res = self._fetch_uncached(raw, max_chars=max_chars)
+        res = self._fetch_uncached(raw, max_chars=max_chars, search_engine=search_engine)
         if res[1] not in ("取得エラー", "検索エラー"):
             with self._cache_lock:
                 self._cache[cache_key] = (now, res)
@@ -1509,9 +1517,16 @@ class CompactHTMLFetcher:
                     self._cache.pop(oldest, None)
         return res
 
-    def fetch_compact_html(self, query_or_url: str, max_chars: int = 18000) -> tuple[str, str, str]:
+    def fetch_compact_html(
+        self,
+        query_or_url: str,
+        max_chars: int = 18000,
+        search_engine: str = "google",
+    ) -> tuple[str, str, str]:
         """Returns `(resolved_url, title, compact_html)` with 30s in-memory cache."""
-        final_url, title, compact_html, _ = self.fetch_compact_html_with_raw(query_or_url, max_chars=max_chars)
+        final_url, title, compact_html, _ = self.fetch_compact_html_with_raw(
+            query_or_url, max_chars=max_chars, search_engine=search_engine
+        )
         return final_url, title, compact_html
 
     def _search_web_results(self, query: str, ctx: ssl.SSLContext, max_results: int = 8) -> list[tuple[str, str]]:
@@ -1551,7 +1566,12 @@ class CompactHTMLFetcher:
             pass
         return []
 
-    def _fetch_uncached(self, raw: str, max_chars: int = 18000) -> tuple[str, str, str, str]:
+    def _fetch_uncached(
+        self,
+        raw: str,
+        max_chars: int = 18000,
+        search_engine: str = "google",
+    ) -> tuple[str, str, str, str]:
         raw = (raw or "").strip()
         if raw.startswith(("MHTML_FB1", "MHTML_V")):
             hint_html = (
@@ -1567,7 +1587,7 @@ class CompactHTMLFetcher:
             raw = urllib.parse.unquote(raw[9:]).strip()
             is_url = False
         else:
-            is_url = raw.startswith(("http://", "https://")) or ("." in raw and " " not in raw)
+            is_url = raw.startswith(("http://", "https://")) or ("." in raw and " " not in raw and "\u3000" not in raw)
 
         try:
             import certifi
@@ -1575,70 +1595,24 @@ class CompactHTMLFetcher:
         except Exception:
             ctx = ssl.create_default_context()
 
-        # Intercept Google/Bing/Yahoo search URLs AND Google homepage BEFORE network fetch
-        # (so datacenter/EU consent.google.com redirects on belmo.io never drop the search box!)
-        if is_url:
-            parsed_u = urllib.parse.urlparse(raw if raw.startswith(("http://", "https://")) else "https://" + raw)
-            host_l = (parsed_u.hostname or "").lower()
-            path_l = (parsed_u.path or "/").lower()
-            if ("google." in host_l or "bing.com" in host_l or "search.yahoo." in host_l) and "/search" in path_l:
-                qs_u = urllib.parse.parse_qs(parsed_u.query)
-                q_val = (qs_u.get("q") or qs_u.get("p") or [""])[0].strip()
-                if q_val:
-                    raw = q_val
-                    is_url = False
-            elif "google." in host_l and path_l in ("", "/", "/webhp"):
-                final_g = raw if raw.startswith(("http://", "https://")) else "https://" + raw
-                g_html = (
-                    '<html><head><title>Google</title>'
-                    '<style>body{background:#ffffff;padding:12px;text-align:center;}</style></head>'
-                    '<body>'
-                    '<h1 style="color:#1a73e8;text-align:center;font-size:20px;">Google</h1>'
-                    '<input id="f1" type="text" placeholder="Google で検索または URL を入力" value="">'
-                    '<button onclick="form_submit:search://|f1">🔍 Google 検索</button>'
-                    '<hr>'
-                    '<a href="https://news.google.com/?hl=ja">ニュース</a>'
-                    '<a href="https://ja.wikipedia.org/wiki/">Wikipedia</a>'
-                    '<a href="https://www.yahoo.co.jp/">Yahoo! JAPAN</a>'
-                    '<a href="chrome://newtab">ホームへ戻る</a>'
-                    '</body></html>'
-                )
-                return final_g, "Google", g_html, g_html
-
+        # Route search keywords directly to the configured real search engine (Yahoo! JAPAN / Google)
         if not is_url:
-            search_url = f"https://html.duckduckgo.com/html/?q={urllib.parse.quote(raw)}"
-            try:
-                results = self._search_web_results(raw, ctx, max_results=8)
-                cards = []
-                for r_title, r_href in results:
-                    cards.append(
-                        f'<div style="background:#f8fbff;border:1px solid #d8e0ed;border-radius:6px;padding:6px;margin:4px;">'
-                        f'<a href="{html_mod.escape(r_href, quote=True)}">{html_mod.escape(r_title)}</a>'
-                        f'<p>{html_mod.escape(r_href[:60])}</p></div>'
-                    )
-                if not cards:
-                    cards.append("<p>検索結果が見つかりませんでした。</p>")
-                q_esc = html_mod.escape(raw, quote=True)
-                out_html = (
-                    f"<html><head><title>検索: {html_mod.escape(raw[:18])}</title>"
-                    f"<style>body{{background:#f8fafc;padding:6px;}}</style></head>"
-                    f"<body><h1>検索結果: {html_mod.escape(raw[:24])}</h1>"
-                    f'<input id="sq" type="text" placeholder="検索語を入力..." value="{q_esc}">'
-                    f'<button onclick="form_submit:search://|sq">🔍 再検索</button>'
-                    f"{''.join(cards)}"
-                    f"<a href=\"chrome://newtab\">ホームへ戻る</a></body></html>"
-                )
-                out_s = out_html[:max_chars]
-                return f"search://{urllib.parse.quote(raw)}", f"検索: {raw[:18]}", out_s, out_s
-            except Exception as exc:
-                err_html = (
-                    f"<html><head><title>検索エラー</title></head>"
-                    f"<body><h1>検索エラー</h1><p>{html_mod.escape(str(exc)[:120])}</p>"
-                    f"<a href=\"chrome://newtab\">新しいタブへ戻る</a></body></html>"
-                )
-                return search_url, "検索エラー", err_html, ""
-
-        url = raw if raw.startswith(("http://", "https://")) else "https://" + raw
+            q_enc = urllib.parse.quote(raw)
+            if (search_engine or "").strip().lower() == "yahoo":
+                url = f"https://search.yahoo.co.jp/search?p={q_enc}"
+            else:
+                url = f"https://www.google.com/search?hl=ja&q={q_enc}"
+        else:
+            url = raw if raw.startswith(("http://", "https://")) else "https://" + raw
+            # Percent-encode any unescaped Japanese/space chars in URL query/path
+            p_u = urllib.parse.urlsplit(url)
+            url = urllib.parse.urlunsplit((
+                p_u.scheme,
+                p_u.netloc,
+                urllib.parse.quote(p_u.path, safe="/:@!$&'()*+,;=-._~%"),
+                urllib.parse.quote(p_u.query, safe="=&/:@!$()*+,;?-._~%"),
+                urllib.parse.quote(p_u.fragment, safe="/:@!$&'()*+,;=-._~%"),
+            ))
         try:
             def _fetch_decoded(target_url: str) -> tuple[str, str]:
                 import gzip as _gzip
@@ -1708,27 +1682,6 @@ class CompactHTMLFetcher:
                 return furl, rb.decode("utf-8", errors="replace")
 
             final_url, html_text = _fetch_decoded(url)
-            parsed_final = urllib.parse.urlparse(final_url)
-            host_final = (parsed_final.hostname or "").lower()
-            path_final = (parsed_final.path or "/").lower()
-
-            # Smart Google Homepage: prominent real search box + button + quick links!
-            if "google." in host_final and path_final in ("/", "/webhp"):
-                g_html = (
-                    '<html><head><title>Google</title>'
-                    '<style>body{background:#ffffff;padding:12px;text-align:center;}</style></head>'
-                    '<body>'
-                    '<h1 style="color:#1a73e8;text-align:center;font-size:20px;">Google</h1>'
-                    '<input id="f1" type="text" placeholder="Google で検索または URL を入力" value="">'
-                    '<button onclick="form_submit:search://|f1">🔍 Google 検索</button>'
-                    '<hr>'
-                    '<a href="https://news.google.com/?hl=ja">ニュース</a>'
-                    '<a href="https://ja.wikipedia.org/wiki/">Wikipedia</a>'
-                    '<a href="https://www.yahoo.co.jp/">Yahoo! JAPAN</a>'
-                    '<a href="chrome://newtab">ホームへ戻る</a>'
-                    '</body></html>'
-                )
-                return final_url, "Google", g_html, html_text
 
             # Smart main-content extraction for heavy modern sites (GitHub, Wikipedia, news, blogs)
             parse_source = html_text
@@ -1982,7 +1935,8 @@ def start_healthcheck_server(
 
 COMPLEX_SPA_DOMAINS = (
     "youtube.com", "youtu.be", "m.youtube.com",
-    "yahoo.co.jp", "www.yahoo.co.jp",
+    "yahoo.co.jp", "www.yahoo.co.jp", "search.yahoo.co.jp",
+    "google.com", "www.google.com", "google.co.jp", "www.google.co.jp",
     "x.com", "twitter.com", "instagram.com", "tiktok.com",
     "twitch.tv", "open.spotify.com", "discord.com", "notion.so",
     "figma.com", "canva.com", "scratch.mit.edu", "turbowarp.org",
@@ -2006,7 +1960,7 @@ def is_complex_spa_url(url: str) -> bool:
 
 
 def is_js_spa_shell(raw_html: str, compact_html: str) -> bool:
-    """Detect JS-only SPA shells (empty root/app mount, YouTube app, module scripts, 'enable JavaScript' walls)."""
+    """Detect JS-only SPA shells & heavy external JS library bundles (React/Vue/Three/Chart/D3/etc.)."""
     low_raw = (raw_html or "").lower()
     if "<script" not in low_raw:
         return False
@@ -2016,10 +1970,18 @@ def is_js_spa_shell(raw_html: str, compact_html: str) -> bool:
         "enable javascript", "javascriptを有効",
         "javascript is required", "need to enable javascript",
     )
+    heavy_libs = (
+        "react.production", "react-dom", "vue.global", "vue.runtime",
+        "three.min.js", "three.module", "chart.js", "chart.umd",
+        "d3.min.js", "pixi.min.js", "gsap.min.js", "svelte", "angular",
+    )
     has_marker = any(m in low_raw for m in markers)
+    has_heavy_lib = any(lib in low_raw for lib in heavy_libs)
     plain = re.sub(r"<[^>]+>", " ", compact_html or "")
     plain = re.sub(r"\s+", " ", plain).replace("ホームへ戻る", "").strip()
     if "表示できるテキストがありませんでした" in (compact_html or ""):
+        return True
+    if has_heavy_lib and len(plain) < 420:
         return True
     if has_marker and len(plain) < 220:
         return True
@@ -2055,12 +2017,15 @@ class ScratchAttachBridge:
         reconnect_fn: Callable[[], Any] | None = None,
         shared_pool_getter: Callable[[], Any] | None = None,
         shared_pool_reaper: Callable[[float], bool] | None = None,
+        bookmarks: FirebaseBookmarkStore | None = None,
     ) -> None:
         self.pool = pool
         self.transport = transport
         self.reconnect_fn = reconnect_fn
         self._shared_pool_getter = shared_pool_getter
         self._shared_pool_reaper = shared_pool_reaper
+        self.bookmarks = bookmarks or FirebaseBookmarkStore()
+        self.search_engine = "google"
         self.render_mode = render_mode
         self.raster_step = raster_step
         self.ack_timeout = ack_timeout
@@ -2339,11 +2304,26 @@ class ScratchAttachBridge:
         return 3, env
 
     def push_dom_url(self, query_or_url: str) -> dict[str, Any]:
-        final_url, title, compact_html = self.fetcher.fetch_compact_html(query_or_url, max_chars=self.max_dom_chars)
+        final_url, title, compact_html = self.fetcher.fetch_compact_html(
+            query_or_url, max_chars=self.max_dom_chars, search_engine=self.search_engine
+        )
         kind, env = self.build_dom_envelope(final_url, title, compact_html)
         stats = self._send_envelope(kind, env, label=f"DOM {title} ({final_url})")
         stats.update({"url": final_url, "title": title, "html_chars": len(compact_html)})
         return stats
+
+    def build_bookmarks_envelope(self) -> tuple[int, str]:
+        """Encode Firebase/local bookmark list (`title|url` lines) as `CLD_KIND = 5`."""
+        text = self.bookmarks.format_for_scratch(max_items=16)
+        pal_d = "1000"
+        body_d = encode_char_map_digits(text, self.char_idx, max_chars=1600)
+        env = f"{len(pal_d):05d}{pal_d}{0:05d}{body_d}"
+        return 5, env
+
+    def push_bookmarks(self) -> dict[str, Any]:
+        kind, env = self.build_bookmarks_envelope()
+        src = "Firebase" if self.bookmarks.is_firebase_enabled() else "Local"
+        return self._send_envelope(kind, env, label=f"BOOKMARKS ({src})")
 
     def push_fetch_response(self, url: str) -> dict[str, Any]:
         """Proxy JS `fetch(url)` via `CLD_KIND = 4` without touching tabs/URL in Scratch."""
@@ -2378,23 +2358,39 @@ class ScratchAttachBridge:
         missing = sum(1 for ch in vis if self.char_idx.get(ch, 0) == 0)
         return missing / len(vis)
 
+    def _resolve_nav_target(self, raw_input: str) -> str:
+        raw = (raw_input or "").strip()
+        if raw.lower().startswith("search://"):
+            q_str = urllib.parse.unquote(raw[9:]).strip()
+            q_enc = urllib.parse.quote(q_str)
+            return f"https://search.yahoo.co.jp/search?p={q_enc}" if self.search_engine == "yahoo" else f"https://www.google.com/search?hl=ja&q={q_enc}"
+        is_url = raw.startswith(("http://", "https://", "file://", "data:")) or ("." in raw and " " not in raw and "\u3000" not in raw)
+        if not is_url:
+            q_enc = urllib.parse.quote(raw)
+            return f"https://search.yahoo.co.jp/search?p={q_enc}" if self.search_engine == "yahoo" else f"https://www.google.com/search?hl=ja&q={q_enc}"
+        return raw if raw.startswith(("http://", "https://", "file://", "data:")) else "https://" + raw
+
     def push_auto_url(self, query_or_url: str) -> dict[str, Any]:
-        """Auto-Hybrid router: Scratch-First DOM for normal sites, lazy V8 Chromium for YouTube/SPAs/rare UTF-8."""
+        """Auto-Hybrid router: Scratch-First DOM for normal sites, lazy V8 Chromium for Google/Yahoo/YouTube/SPAs/JS libs."""
         raw = (query_or_url or "").strip()
         if raw.lower().startswith(("v8:", "cr:")):
-            target = raw.split(":", 1)[1].strip()
+            target = self._resolve_nav_target(raw.split(":", 1)[1].strip())
             v8_res = self._push_v8_nav(target)
             if v8_res is not None:
                 return v8_res
             raw = target
+        else:
+            raw = self._resolve_nav_target(raw)
 
         if self.render_mode == "auto" and is_complex_spa_url(raw):
             v8_res = self._push_v8_nav(raw)
             if v8_res is not None:
                 return v8_res
 
-        # Try lightweight Scratch-First DOM fetch first (retaining actual raw_html for SPA detection!)
-        final_url, title, compact_html, raw_html = self.fetcher.fetch_compact_html_with_raw(raw, max_chars=self.max_dom_chars)
+        # Try lightweight Scratch-First DOM fetch first (retaining actual raw_html for SPA/JS-lib detection!)
+        final_url, title, compact_html, raw_html = self.fetcher.fetch_compact_html_with_raw(
+            raw, max_chars=self.max_dom_chars, search_engine=self.search_engine
+        )
         if self.render_mode == "auto":
             if is_js_spa_shell(raw_html, compact_html) or self._missing_utf8_ratio(compact_html) > 0.20:
                 v8_res = self._push_v8_nav(final_url)
@@ -2418,6 +2414,32 @@ class ScratchAttachBridge:
                     self._announce_ping("HELLO")
                     if self.render_mode in ("dl", "fb") and self.pool is not None:
                         self.push_current_view()
+                    elif self.bookmarks.is_firebase_enabled():
+                        self.push_bookmarks()
+                    return
+                if cmd.startswith("SET_ENGINE:"):
+                    eng = cmd.split(":", 1)[1].strip().lower()
+                    if eng in ("google", "yahoo"):
+                        self.search_engine = eng
+                        if self.pool is not None:
+                            self.pool.execute_command(cmd)
+                        print(f"[scratchattach] Search engine set -> {eng}", flush=True)
+                    return
+                if cmd == "BM_SYNC":
+                    self.push_bookmarks()
+                    return
+                if cmd.startswith("BM_ADD:"):
+                    rest = cmd[7:]
+                    if "|" in rest:
+                        bt, bu = rest.split("|", 1)
+                        self.bookmarks.add_bookmark(bu.strip(), bt.strip())
+                    else:
+                        self.bookmarks.add_bookmark(rest.strip(), rest.strip())
+                    self.push_bookmarks()
+                    return
+                if cmd.startswith("BM_DEL:"):
+                    self.bookmarks.delete_bookmark(cmd[7:].strip())
+                    self.push_bookmarks()
                     return
                 if cmd.startswith("FETCH:"):
                     # JS external network proxy works in ALL modes!
@@ -2509,6 +2531,7 @@ def main() -> int:
     primary_holder: dict[str, Any] = {"adapter": None, "bridge": None}
     tw_holder: dict[str, Any] = {"adapter": None, "bridge": None}
     shared_fetcher = CompactHTMLFetcher()
+    shared_bookmarks = FirebaseBookmarkStore()
 
     def _health_info() -> dict[str, Any]:
         pb = primary_holder.get("bridge")
@@ -2547,6 +2570,7 @@ def main() -> int:
             "scratch_error": sc_err,
             "turbowarp_connected": tw_ok,
             "turbowarp_error": tw_err,
+            "firebase_enabled": shared_bookmarks.is_firebase_enabled(),
             "last_cmd": last_cmd,
             "frames_sent": frames_sent,
         }
@@ -2644,6 +2668,7 @@ def main() -> int:
                     reconnect_fn=lambda: connect_scratchattach_cloud("turbowarp", args.project_id, var_delay=0.0),
                     shared_pool_getter=_get_shared_browser_pool,
                     shared_pool_reaper=_reap_shared_pool_if_idle,
+                    bookmarks=shared_bookmarks,
                 )
                 tw_br.fetcher = shared_fetcher
                 tw_br.start(push_initial=(args.render_mode in ("dl", "fb")))
@@ -2680,6 +2705,7 @@ def main() -> int:
                     reconnect_fn=lambda: connect_scratchattach_cloud(args.platform, args.project_id, var_delay=args.var_delay),
                     shared_pool_getter=_get_shared_browser_pool,
                     shared_pool_reaper=_reap_shared_pool_if_idle,
+                    bookmarks=shared_bookmarks,
                 )
                 br.fetcher = shared_fetcher
                 br.start(push_initial=(args.render_mode in ("dl", "fb")))

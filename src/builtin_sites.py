@@ -28,58 +28,20 @@ body{background:linear-gradient(180deg,#f8fbff,#eef3fd);color:var(--ink);font-si
 </div>
 <div class="search"><button onclick="browser_omni">🔍 URLを入力 または ウェブ検索...</button><button onclick="html_paste">📋 統合型HTML貼付</button></div>
 <div class="grid">
-<div class="tile"><a href="https://search.scratch.jp">🔍 検索</a><div class="badge">search.jp</div></div>
+<div class="tile"><a href="chrome://settings">⚙ 設定</a><div class="badge">検索エンジン</div></div>
+<div class="tile"><a href="chrome://bookmarks">★ ブックマーク</a><div class="badge">Firebase</div></div>
 <div class="tile"><a href="https://formslab.scratch.jp">📝 フォーム</a><div class="badge">全Input</div></div>
-<div class="tile"><a href="https://jslab.scratch.jp">⚡ JSラボ</a><div class="badge">V8互換</div></div>
+<div class="tile"><a href="https://jslab.scratch.jp">⚡ JSラボ</a><div class="badge">ES2026+</div></div>
 <div class="tile"><a href="https://css3.scratch.jp">🎨 CSS3</a><div class="badge">HTML5</div></div>
-<div class="tile"><a href="https://news.scratch.jp">📰 ニュース</a><div class="badge">news.jp</div></div>
 <div class="tile"><a href="chrome://editor">💻 編集</a><div class="badge">エディタ</div></div>
 </div>
 <script>
 const el = document.getElementById("clock");
 const d = new Date();
 const pad = (n) => (n < 10 ? "0" + n : "" + n);
-const msg = `ES2024+ 稼働中 | ${d.toLocaleTimeString()}`;
+const msg = `ES2026 稼働中 | ${d.toLocaleTimeString()}`;
 el.textContent = msg;
 console.log("NewTab ready:", msg);
-</script></body></html>""",
-    ),
-    (
-        "https://search.scratch.jp",
-        "Scratch検索",
-        """<!DOCTYPE html><html><head><title>Scratch検索</title>
-<style>
-body{background:#ffffff;color:#202124;padding:10px;}
-h1{color:#1a73e8;font-size:20px;margin:4px 0;}
-.bar{background:#f1f3f4;border:1px solid #dadce0;border-radius:12px;padding:6px 10px;margin:6px 0;}
-.res{border:1px solid #e8eaed;border-radius:8px;padding:7px;margin:6px 0;background:#fbfdff;}
-.url{color:#137333;font-size:10px;}
-.desc{color:#5f6368;font-size:11px;}
-</style></head><body>
-<h1>Scratch検索</h1>
-<div class="bar"><button id="qbtn" onclick="doFilter()">🔍 検索キーワードを変更</button><button onclick="browser_omni">🌐 URLまたは検索語を入力</button></div>
-<div id="stat" class="desc">全5件の日本語サイトを表示中</div>
-<div id="results">
-<div class="res"><a href="https://gallery.scratch.jp">画像ギャラリー - SVG・PNG・Canvas描画</a><div class="url">https://gallery.scratch.jp</div><div class="desc">高解像度ビットマップ、データURL画素描画、Canvas2D図形。</div></div>
-<div class="res"><a href="https://jslab.scratch.jp">JSラボ - ES2024+ 実行テスト</a><div class="url">https://jslab.scratch.jp</div><div class="desc">アロー関数、クラス、分割代入、map/filter/reduce、JSON、DOM操作。</div></div>
-<div class="res"><a href="https://css3.scratch.jp">CSS3 &amp; HTML5 ショーケース</a><div class="url">https://css3.scratch.jp</div><div class="desc">Flexbox、Grid、CSS変数、グラデーション、角丸、影、テーブル。</div></div>
-<div class="res"><a href="https://news.scratch.jp">日本語ニュース＆天気</a><div class="url">https://news.scratch.jp</div><div class="desc">最新テクノロジー、Scratch、天気予報をJSで切替表示。</div></div>
-<div class="res"><a href="chrome://editor">HTML/CSS/JS ライブエディタ</a><div class="url">chrome://editor</div><div class="desc">自分で書いたコードをその場でブラウザ描画！</div></div>
-</div>
-<script>
-const items = [
-  {t:"画像ギャラリー",u:"https://gallery.scratch.jp",d:"SVG/PNG/Canvas2D描画デモ"},
-  {t:"JSラボ ES2024+",u:"https://jslab.scratch.jp",d:"最新JavaScript互換エンジン"},
-  {t:"CSS3 HTML5",u:"https://css3.scratch.jp",d:"Flex/Grid/var()/グラデーション"},
-  {t:"日本語ニュース",u:"https://news.scratch.jp",d:"カテゴリ切替＆天気ポータル"},
-  {t:"ライブエディタ",u:"chrome://editor",d:"カスタムHTML5を即座に実行"}
-];
-function doFilter(){
-  const q = prompt("検索語を入力 (空で全件):");
-  const hit = q ? items.filter(x => x.t.includes(q) || x.d.includes(q)) : items;
-  document.getElementById("stat").textContent = `検索結果: ${hit.length}件`;
-  console.log("Search:", q, "hits:", hit.length);
-}
 </script></body></html>""",
     ),
     (
@@ -177,21 +139,21 @@ h1{font-size:17px;color:#0b57d0;margin:4px 0;}
     ),
     (
         "https://jslab.scratch.jp",
-        "JSラボ V8互換",
-        """<!DOCTYPE html><html><head><title>JSラボ V8互換</title>
+        "JSラボ ES2026",
+        """<!DOCTYPE html><html><head><title>JSラボ ES2026</title>
 <style>
 body{background:#181a20;color:#e8eaed;padding:8px;}
-h1{color:#8ab4f8;font-size:16px;margin:4px 0;}
+h1{color:#8ab4f8;font-size:15px;margin:4px 0;}
 .box{background:#23262f;border:1px solid #3c4043;border-radius:8px;padding:6px;margin:4px 0;font-size:10px;}
 </style></head><body>
-<h1>⚡ V8互換 汎用JSエンジン ライブ検証</h1>
+<h1>⚡ ES2026 + ライブラリ互換 JSエンジン実測</h1>
 <div id="out1" class="box">実行待機中...</div>
 <div id="out2" class="box">実行待機中...</div>
 <div id="out3" class="box">実行待機中...</div>
 <div id="out4" class="box">実行待機中...</div>
 <div id="out5" class="box">実行待機中...</div>
 <div id="secret" class="box" style="display:none">display:none で非表示</div>
-<div class="box"><button onclick="runLab()">▶ もう一度JSを実行</button><button onclick="toggleSecret()">👁 非表示要素を切替</button></div>
+<div class="box"><button onclick="runLab()">▶ もう一度ES2026を実行</button><button onclick="toggleSecret()">👁 非表示要素を切替</button></div>
 <script>
 function calcTri(n) {
   let acc = 0;
@@ -203,21 +165,25 @@ function calcTri(n) {
 function runLab() {
   const nums = [2, 3, 4, 5, 6];
   const sq = nums.map(x => x * x);
-  const big = nums.filter(x => x >= 4);
-  const sum = nums.reduce((a, b) => a + b, 0);
+  const sumP = Math.sumPrecise([1.5, 2.5, 3]);
+  const isErr = Error.isError(new Error("es2026"));
+  const esc = RegExp.escape("a+b");
+  const s1 = new Set([1, 2, 3]);
+  const s2 = new Set([2, 3, 4]);
+  const si = s1.intersection(s2);
+  const it0 = Iterator.from([10, 20, 30, 40]);
+  const it2 = it0.take(2);
+  const lsum = _.sum([10, 20, 30]);
+  const luniq = _.uniq([1, 2, 2, 3]);
   const tri = calcTri(10);
-  const obj = { ok: true, ver: 3 };
-  const j = JSON.stringify(obj);
-  const root = Math.sqrt(144);
-  localStorage.setItem("sc_ver", "3.0");
-  const lv = localStorage.getItem("sc_ver");
-  document.getElementById("out1").textContent = `map/filter: [${sq.join(",")}] / [${big.join(",")}]`;
-  document.getElementById("out2").textContent = `reduce sum=${sum} | for calcTri(10)=${tri}`;
-  document.getElementById("out3").textContent = `Math.sqrt(144)=${root} | 2**5=${2 ** 5}`;
-  document.getElementById("out4").textContent = `JSON=${j} | LS=${lv}`;
-  const grade = tri === 55 ? "ALL PASS" : "CHECK";
-  document.getElementById("out5").textContent = `判定: ${grade} (ハードコード無し実演算)`;
-  console.log("JSLab:", grade, sum, tri, j);
+  const today = Temporal.Now.plainDateISO();
+  document.getElementById("out1").textContent = `ES2026 Math.sumPrecise=${sumP} | Error.isError=${isErr} | RegExp.escape=${esc}`;
+  document.getElementById("out2").textContent = `Set.intersection=[${si.join(",")}] (size=${si.size}) | Iterator.take(2)=[${it2.join(",")}]`;
+  document.getElementById("out3").textContent = `Lodash _.sum=${lsum} | _.uniq=[${luniq.join(",")}] | map=[${sq.join(",")}]`;
+  document.getElementById("out4").textContent = `Temporal=${today} | calcTri(10)=${tri} | Math.hypot(3,4)=${Math.hypot(3, 4)}`;
+  const grade = (sumP === 7 && isErr === "true" && lsum === 60 && tri === 55) ? "ES2026 ALL PASS" : "CHECK";
+  $("#out5").text(`jQuery $() + 判定: ${grade}`);
+  console.log("JSLab ES2026:", grade, sumP, lsum, tri);
 }
 function toggleSecret() {
   document.getElementById("secret").style.display = "block";
@@ -553,8 +519,8 @@ def collect_required_chars() -> set[str]:
         "壺甕盃椀箸膳箪笥襖障子畳軒庇瓦棟梁柱桁垂木梯子欄干縁側床間"
     ):
         chars.add(ch)
-    # Guaranteed UI & HTML5 form vector icons
-    for ch in "📅🕒📝👁📋±🔍🌐★☀＋－×←→↻✓●○▼▶▾▸▲":
+    # Guaranteed UI, Loading Spinner & HTML5 form vector icons
+    for ch in "📅🕒📝👁📋±🔍🌐★☆☀⚙📑🗑🔄◐◓◑◒＋－×←→↻✓●○▼▶▾▸▲":
         chars.add(ch)
     # Extra UI & all built-in site text
     for ch in EXTRA_UI_TEXT:
