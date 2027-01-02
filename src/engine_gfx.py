@@ -1002,10 +1002,12 @@ def build_gfx_engine(sp: TargetBuilder) -> None:
         ]),
     ])
 
-    def _dl_num(start_expr, width: int):
+    def _dl_num(offset: int, width: int):
+        def _pos(delta: int):
+            return sp.add(sp.var("DL_P"), delta) if delta else sp.var("DL_P")
         if width == 1:
-            return sp.add(sp.letter_of(start_expr, sp.var("DL_SRC")), 0)
-        parts = [sp.letter_of(sp.add(start_expr, i) if i else start_expr, sp.var("DL_SRC")) for i in range(width)]
+            return sp.add(sp.letter_of(_pos(offset), sp.var("DL_SRC")), 0)
+        parts = [sp.letter_of(_pos(offset + i), sp.var("DL_SRC")) for i in range(width)]
         return sp.add(sp.join_all(*parts), 0)
 
     # gfx_draw_dl_stream(dl_str) -> Real Chromium Blink Display-List + RLE patches (Mode 2)
@@ -1022,12 +1024,12 @@ def build_gfx_engine(sp: TargetBuilder) -> None:
             sp.if_(sp.eq(sp.var("DL_OP"), "0"), [sp.stop_this_script()]),
             # Opcode 1: X(3) Y(3) W(3) H(3) R(2) CC(3) -> filled solid/rounded rect
             sp.if_(sp.eq(sp.var("DL_OP"), "1"), [
-                sp.set_var("DL_X", _dl_num(sp.var("DL_P"), 3)),
-                sp.set_var("DL_Y", _dl_num(sp.add(sp.var("DL_P"), 3), 3)),
-                sp.set_var("DL_W", _dl_num(sp.add(sp.var("DL_P"), 6), 3)),
-                sp.set_var("DL_H", _dl_num(sp.add(sp.var("DL_P"), 9), 3)),
-                sp.set_var("DL_R", _dl_num(sp.add(sp.var("DL_P"), 12), 2)),
-                sp.set_var("DL_C1", _dl_num(sp.add(sp.var("DL_P"), 14), 3)),
+                sp.set_var("DL_X", _dl_num(0, 3)),
+                sp.set_var("DL_Y", _dl_num(3, 3)),
+                sp.set_var("DL_W", _dl_num(6, 3)),
+                sp.set_var("DL_H", _dl_num(9, 3)),
+                sp.set_var("DL_R", _dl_num(12, 2)),
+                sp.set_var("DL_C1", _dl_num(14, 3)),
                 sp.change_var("DL_P", 17),
                 sp.set_var("DL_COL", sp.item_of("FB_PAL", sp.var("DL_C1"))),
                 sp.set_var("DL_DY", sp.sub(sp.var("VP_TOP"), sp.var("DL_Y"))),
@@ -1037,12 +1039,12 @@ def build_gfx_engine(sp: TargetBuilder) -> None:
             ]),
             # Opcode 2: X(3) Y(3) W(3) H(3) C1(3) C2(3) -> 8-band vertical linear gradient
             sp.if_(sp.eq(sp.var("DL_OP"), "2"), [
-                sp.set_var("DL_X", _dl_num(sp.var("DL_P"), 3)),
-                sp.set_var("DL_Y", _dl_num(sp.add(sp.var("DL_P"), 3), 3)),
-                sp.set_var("DL_W", _dl_num(sp.add(sp.var("DL_P"), 6), 3)),
-                sp.set_var("DL_H", _dl_num(sp.add(sp.var("DL_P"), 9), 3)),
-                sp.set_var("DL_C1", _dl_num(sp.add(sp.var("DL_P"), 12), 3)),
-                sp.set_var("DL_C2", _dl_num(sp.add(sp.var("DL_P"), 15), 3)),
+                sp.set_var("DL_X", _dl_num(0, 3)),
+                sp.set_var("DL_Y", _dl_num(3, 3)),
+                sp.set_var("DL_W", _dl_num(6, 3)),
+                sp.set_var("DL_H", _dl_num(9, 3)),
+                sp.set_var("DL_C1", _dl_num(12, 3)),
+                sp.set_var("DL_C2", _dl_num(15, 3)),
                 sp.change_var("DL_P", 18),
                 sp.set_var("DL_COL", sp.item_of("FB_PAL", sp.var("DL_C1"))),
                 sp.set_var("DL_COL2", sp.item_of("FB_PAL", sp.var("DL_C2"))),
@@ -1084,12 +1086,12 @@ def build_gfx_engine(sp: TargetBuilder) -> None:
             ]),
             # Opcode 3: X(3) Y(3) W(3) H(3) LW(1) CC(3) -> border / horizontal line
             sp.if_(sp.eq(sp.var("DL_OP"), "3"), [
-                sp.set_var("DL_X", _dl_num(sp.var("DL_P"), 3)),
-                sp.set_var("DL_Y", _dl_num(sp.add(sp.var("DL_P"), 3), 3)),
-                sp.set_var("DL_W", _dl_num(sp.add(sp.var("DL_P"), 6), 3)),
-                sp.set_var("DL_H", _dl_num(sp.add(sp.var("DL_P"), 9), 3)),
-                sp.set_var("DL_LW", _dl_num(sp.add(sp.var("DL_P"), 12), 1)),
-                sp.set_var("DL_C1", _dl_num(sp.add(sp.var("DL_P"), 13), 3)),
+                sp.set_var("DL_X", _dl_num(0, 3)),
+                sp.set_var("DL_Y", _dl_num(3, 3)),
+                sp.set_var("DL_W", _dl_num(6, 3)),
+                sp.set_var("DL_H", _dl_num(9, 3)),
+                sp.set_var("DL_LW", _dl_num(12, 1)),
+                sp.set_var("DL_C1", _dl_num(13, 3)),
                 sp.change_var("DL_P", 16),
                 sp.if_(sp.lt(sp.var("DL_LW"), 1), [sp.set_var("DL_LW", 1)]),
                 sp.set_var("DL_COL", sp.item_of("FB_PAL", sp.var("DL_C1"))),
@@ -1111,18 +1113,18 @@ def build_gfx_engine(sp: TargetBuilder) -> None:
             ]),
             # Opcode 4: X(3) Y(3) W(3) SZ(2) ROWS(2) CC(3) N(3) + N*4 CHAR_MAP digits -> crisp text run
             sp.if_(sp.eq(sp.var("DL_OP"), "4"), [
-                sp.set_var("DL_X", _dl_num(sp.var("DL_P"), 3)),
-                sp.set_var("DL_Y", _dl_num(sp.add(sp.var("DL_P"), 3), 3)),
-                sp.set_var("DL_W", _dl_num(sp.add(sp.var("DL_P"), 6), 3)),
-                sp.set_var("DL_SZ", _dl_num(sp.add(sp.var("DL_P"), 9), 2)),
-                sp.set_var("DL_ROWS", _dl_num(sp.add(sp.var("DL_P"), 11), 2)),
-                sp.set_var("DL_C1", _dl_num(sp.add(sp.var("DL_P"), 13), 3)),
-                sp.set_var("DL_N", _dl_num(sp.add(sp.var("DL_P"), 16), 3)),
+                sp.set_var("DL_X", _dl_num(0, 3)),
+                sp.set_var("DL_Y", _dl_num(3, 3)),
+                sp.set_var("DL_W", _dl_num(6, 3)),
+                sp.set_var("DL_SZ", _dl_num(9, 2)),
+                sp.set_var("DL_ROWS", _dl_num(11, 2)),
+                sp.set_var("DL_C1", _dl_num(13, 3)),
+                sp.set_var("DL_N", _dl_num(16, 3)),
                 sp.change_var("DL_P", 19),
                 sp.set_var("DL_TXT", ""),
                 sp.set_var("DL_I", 0),
                 sp.repeat(sp.var("DL_N"), [
-                    sp.set_var("DL_CH_IDX", _dl_num(sp.var("DL_P"), 4)),
+                    sp.set_var("DL_CH_IDX", _dl_num(0, 4)),
                     sp.change_var("DL_P", 4),
                     sp.if_else(sp.eq(sp.var("DL_CH_IDX"), 0), [
                         sp.set_var("DL_TXT", sp.join(sp.var("DL_TXT"), "\n")),
@@ -1150,12 +1152,12 @@ def build_gfx_engine(sp: TargetBuilder) -> None:
             ]),
             # Opcode 5: X(3) Y(3) W(3) H(3) STEP(1) RUNS(4) + RUNS*(LEN(2)+CC(3)) -> RLE raster patch
             sp.if_(sp.eq(sp.var("DL_OP"), "5"), [
-                sp.set_var("DL_X", _dl_num(sp.var("DL_P"), 3)),
-                sp.set_var("DL_Y", _dl_num(sp.add(sp.var("DL_P"), 3), 3)),
-                sp.set_var("DL_W", _dl_num(sp.add(sp.var("DL_P"), 6), 3)),
-                sp.set_var("DL_H", _dl_num(sp.add(sp.var("DL_P"), 9), 3)),
-                sp.set_var("DL_STEP", _dl_num(sp.add(sp.var("DL_P"), 12), 1)),
-                sp.set_var("DL_RUNS", _dl_num(sp.add(sp.var("DL_P"), 13), 4)),
+                sp.set_var("DL_X", _dl_num(0, 3)),
+                sp.set_var("DL_Y", _dl_num(3, 3)),
+                sp.set_var("DL_W", _dl_num(6, 3)),
+                sp.set_var("DL_H", _dl_num(9, 3)),
+                sp.set_var("DL_STEP", _dl_num(12, 1)),
+                sp.set_var("DL_RUNS", _dl_num(13, 4)),
                 sp.change_var("DL_P", 17),
                 sp.if_(sp.lt(sp.var("DL_STEP"), 1), [sp.set_var("DL_STEP", 1)]),
                 sp.set_var("DL_R", sp.floor(sp.div(sp.sub(sp.var("DL_STEP"), 1), 2))),
@@ -1164,8 +1166,8 @@ def build_gfx_engine(sp: TargetBuilder) -> None:
                 sp.pen_up(),
                 sp.pen_size(sp.var("DL_STEP")),
                 sp.repeat(sp.var("DL_RUNS"), [
-                    sp.set_var("DL_RLEN", _dl_num(sp.var("DL_P"), 2)),
-                    sp.set_var("DL_C1", _dl_num(sp.add(sp.var("DL_P"), 2), 3)),
+                    sp.set_var("DL_RLEN", _dl_num(0, 2)),
+                    sp.set_var("DL_C1", _dl_num(2, 3)),
                     sp.change_var("DL_P", 5),
                     sp.set_var("DL_DY", sp.sub(sp.sub(sp.var("VP_TOP"), sp.var("DL_Y")), sp.add(sp.var("DL_RY"), sp.var("DL_R")))),
                     sp.if_(sp.land(sp.gt(sp.var("DL_DY"), sp.var("VP_BOT")), sp.lt(sp.var("DL_RY"), sp.var("DL_H"))), [

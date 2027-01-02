@@ -96,6 +96,8 @@ def main() -> int:
         cloud_vars = 0
         bad_opcodes: set[str] = set()
         dangling = 0
+        shared_refs = 0
+        parent_mismatches = 0
         costume_names: set[str] = set()
 
         for t in doc.get("targets", []):
@@ -126,7 +128,8 @@ def main() -> int:
 
             blks = t.get("blocks", {})
             total_blocks += len(blks)
-            for _, b in blks.items():
+            child_parents: dict[str, list[str]] = {}
+            for bid, b in blks.items():
                 op = b.get("opcode", "")
                 if op not in OFFICIAL_OPCODES:
                     bad_opcodes.add(op)
@@ -137,9 +140,18 @@ def main() -> int:
                 if par is not None and par not in blks:
                     dangling += 1
                 for inp_val in b.get("inputs", {}).values():
-                    if isinstance(inp_val, list) and len(inp_val) >= 2 and isinstance(inp_val[1], str):
-                        if inp_val[1] not in blks:
-                            dangling += 1
+                    if isinstance(inp_val, list):
+                        for elem in inp_val[1:]:
+                            if isinstance(elem, str):
+                                if elem not in blks:
+                                    dangling += 1
+                                else:
+                                    child_parents.setdefault(elem, []).append(bid)
+            for cid, plist in child_parents.items():
+                if len(plist) > 1:
+                    shared_refs += 1
+                if blks[cid].get("parent") != plist[0]:
+                    parent_mismatches += 1
 
         if bad_opcodes:
             print(f"[FAIL] Non-official opcodes: {sorted(bad_opcodes)}")
@@ -152,6 +164,12 @@ def main() -> int:
             ok = False
         else:
             print("[Gate 1] Block graph integrity (0 dangling refs): PASS")
+
+        if shared_refs or parent_mismatches:
+            print(f"[FAIL] Single-parent BlockRef audit failed: shared={shared_refs}, parent_mismatches={parent_mismatches}")
+            ok = False
+        else:
+            print("[Gate 1] Single-parent BlockRef integrity (0 shared, 0 parent mismatches): PASS")
 
         print(f"[Gate 1] Max list length: {max_list_len:,} / 200,000 -> PASS")
         if cloud_vars > 10:

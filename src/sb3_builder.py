@@ -156,9 +156,18 @@ class TargetBuilder:
         self.blocks[bid] = blk
         return bid
 
+    def _attach_child(self, child_bid: str, parent_bid: str) -> None:
+        existing = self.blocks[child_bid]["parent"]
+        if existing is not None:
+            raise RuntimeError(
+                f"BlockRef {child_bid} ({self.blocks[child_bid]['opcode']}) already has parent {existing}; "
+                "create a fresh BlockRef instead of reusing one!"
+            )
+        self.blocks[child_bid]["parent"] = parent_bid
+
     def _encode_input(self, val: Any, parent: str, fallback: str = "") -> list[Any]:
         if isinstance(val, BlockRef):
-            self.blocks[val.bid]["parent"] = parent
+            self._attach_child(val.bid, parent)
             return [3, val.bid, [10, fallback]]
         if isinstance(val, bool):
             return [1, [10, "true" if val else "false"]]
@@ -172,7 +181,7 @@ class TargetBuilder:
 
     def _encode_bool(self, val: Any, parent: str) -> list[Any]:
         if isinstance(val, BlockRef):
-            self.blocks[val.bid]["parent"] = parent
+            self._attach_child(val.bid, parent)
             return [2, val.bid]
         return [2, None]
 
@@ -309,7 +318,7 @@ class TargetBuilder:
     def key_pressed(self, key: Any) -> BlockRef:
         bid = self._new_block("sensing_keypressed")
         if isinstance(key, BlockRef):
-            self.blocks[key.bid]["parent"] = bid
+            self._attach_child(key.bid, bid)
             self.blocks[bid]["inputs"]["KEY_OPTION"] = [3, key.bid, [10, "space"]]
         else:
             opt = self._new_block(
@@ -468,7 +477,7 @@ class TargetBuilder:
     def switch_costume(self, name_or_idx: Any) -> str:
         bid = self._new_block("looks_switchcostumeto")
         if isinstance(name_or_idx, BlockRef):
-            self.blocks[name_or_idx.bid]["parent"] = bid
+            self._attach_child(name_or_idx.bid, bid)
             self.blocks[bid]["inputs"]["COSTUME"] = [3, name_or_idx.bid, [10, ""]]
         else:
             sh = self._new_block("looks_costume", fields={"COSTUME": [str(name_or_idx), None]}, shadow=True, parent=bid)
@@ -515,7 +524,7 @@ class TargetBuilder:
     def pen_color(self, rgb_expr: Any) -> str:
         bid = self._new_block("pen_setPenColorToColor")
         if isinstance(rgb_expr, BlockRef):
-            self.blocks[rgb_expr.bid]["parent"] = bid
+            self._attach_child(rgb_expr.bid, bid)
             self.blocks[bid]["inputs"]["COLOR"] = [3, rgb_expr.bid, [9, "#000000"]]
         else:
             self.blocks[bid]["inputs"]["COLOR"] = color(str(rgb_expr))
