@@ -25,11 +25,13 @@ Render Modes (`--render-mode`):
 from __future__ import annotations
 
 import argparse
+import collections
 import concurrent.futures
 import getpass
 import html as html_mod
 import html.parser
 import http.server
+import inspect
 import json
 import os
 import pathlib
@@ -151,7 +153,8 @@ class ScratchAttachCloudAdapter:
         self.project_id = str(project_id).strip()
         self.is_official_scratch = is_official_scratch
         self.write_verified = write_verified
-        self._callback: Callable[[str, str], None] | None = None
+        self._callback: Callable[..., None] | None = None
+        self._callback_accepts_user = False
         self._events = None
         self._lock = threading.Lock()
         self._last_sent: dict[str, str] = {}
@@ -334,16 +337,17 @@ class ScratchAttachCloudAdapter:
                                 flush=True,
                             )
                     else:
-                        new_items: list[tuple[int, str, str]] = []
+                        new_items: list[tuple[int, str, str, str]] = []
                         for e in entries:
                             ev_ts = int(e.get("timestamp", 0) or 0)
                             ev_name = normalize_var_name(e.get("name", ""))
                             ev_val = str(e.get("value", ""))
+                            ev_user = str(e.get("user", "") or "")
                             key = (ev_ts, ev_name, ev_val)
                             if ev_ts >= last_ts and key not in seen_keys:
-                                new_items.append(key)
+                                new_items.append((ev_ts, ev_name, ev_val, ev_user))
                         new_items.sort(key=lambda item: (item[0], 0 if item[1] == "REQ" else 1))
-                        for ev_ts, ev_name, ev_val in new_items:
+                        for ev_ts, ev_name, ev_val, ev_user in new_items:
                             seen_keys.add((ev_ts, ev_name, ev_val))
                             if ev_ts > last_ts:
                                 last_ts = ev_ts
@@ -353,7 +357,7 @@ class ScratchAttachCloudAdapter:
                                         f"[scratchattach] HTTP /logs RX ACK={ev_val} ts={ev_ts}",
                                         flush=True,
                                     )
-                                self._callback(ev_name, ev_val)
+                                self._emit_callback(ev_name, ev_val, ev_user)
                         if len(seen_keys) > 200:
                             seen_keys = {k for k in seen_keys if k[0] >= last_ts - 5000}
                 elif not initialized:
@@ -368,8 +372,26 @@ class ScratchAttachCloudAdapter:
                     )
             self._stop_logs.wait(timeout=0.75)
 
-    def on_set(self, callback: Callable[[str, str], None]) -> None:
+    def _emit_callback(self, var_name: str, val: str, user: str = "") -> None:
+        cb = self._callback
+        if not cb:
+            return
+        if self._callback_accepts_user:
+            cb(var_name, val, user)
+        else:
+            cb(var_name, val)
+
+    def on_set(self, callback: Callable[..., None]) -> None:
         self._callback = callback
+        try:
+            sig = inspect.signature(callback)
+            params = list(sig.parameters.values())
+            self._callback_accepts_user = (
+                len(params) >= 3
+                or any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+            )
+        except (TypeError, ValueError):
+            self._callback_accepts_user = False
         events = self.cloud.events()
         self._events = events
 
@@ -377,10 +399,10 @@ class ScratchAttachCloudAdapter:
         def on_set(activity: Any) -> None:
             var_name = normalize_var_name(getattr(activity, "var", ""))
             val = str(getattr(activity, "value", ""))
+            user = str(getattr(activity, "user", "") or "")
             if var_name in ("ACK", "REQ", "REQ_SEQ"):
-                print(f"[scratchattach] CloudEvents RX {var_name}={val[:80]}", flush=True)
-            if self._callback:
-                self._callback(var_name, val)
+                print(f"[scratchattach] CloudEvents RX {var_name}={val[:80]} user={user or '-'}", flush=True)
+            self._emit_callback(var_name, val, user)
 
         @events.event
         def on_ready() -> None:
@@ -613,7 +635,8 @@ def connect_scratchattach_cloud(
                 "keeping the active WebSocket and continuing with runtime PING/CloudEvents recovery.",
                 flush=True,
             )
-        delay = 0.20 if var_delay is None else var_delay
+        default_delay = float(os.environ.get("SCRATCH_VAR_DELAY", "0.11"))
+        delay = max(0.10, default_delay) if var_delay is None else max(0.10, var_delay)
         print(
             f"[scratchattach] Connected to Official scratch.mit.edu cloud "
             f"(project_id={pid}, batch-cooldown={delay}s, write_verified={registration_verified})",
@@ -2018,6 +2041,7 @@ class ScratchAttachBridge:
         shared_pool_getter: Callable[[], Any] | None = None,
         shared_pool_reaper: Callable[[float], bool] | None = None,
         bookmarks: FirebaseBookmarkStore | None = None,
+        inter_user_delay: float | None = None,
     ) -> None:
         self.pool = pool
         self.transport = transport
@@ -2031,6 +2055,11 @@ class ScratchAttachBridge:
         self.ack_timeout = ack_timeout
         self.max_dom_chars = max_dom_chars
         self.v8_idle_seconds = v8_idle_seconds
+        is_official = bool(getattr(transport, "is_official_scratch", False))
+        if inter_user_delay is None:
+            self.inter_user_delay = float(os.environ.get("INTER_USER_DELAY_SEC", "0.65" if is_official else "0.15"))
+        else:
+            self.inter_user_delay = max(0.0, float(inter_user_delay))
         if pool is not None:
             self.chars = pool.chars
             self.char_idx = pool.char_idx
@@ -2056,6 +2085,13 @@ class ScratchAttachBridge:
         self._active_v8 = render_mode in ("dl", "fb")
         self._v8_last_used = 0.0
         self._stop_event = threading.Event()
+        # Fair multi-user FIFO queue with per-user coalescing & inter-user anti-spam spacing
+        self._cmd_queue: collections.deque[tuple[str, str]] = collections.deque()
+        self._cmd_cond = threading.Condition()
+        self._current_tx_user = ""
+        self._last_served_user = ""
+        self._pending_req_user = ""
+        threading.Thread(target=self._cmd_queue_worker, name="scratchchrome-fifo-worker", daemon=True).start()
         if render_mode == "auto":
             threading.Thread(target=self._v8_idle_reaper, daemon=True).start()
         if reconnect_fn is not None:
@@ -2181,6 +2217,8 @@ class ScratchAttachBridge:
 
     def close(self) -> None:
         self._stop_event.set()
+        with self._cmd_cond:
+            self._cmd_cond.notify_all()
         if self.pool is not None and self.render_mode == "auto":
             self._stop_v8_pool()
 
@@ -2215,9 +2253,59 @@ class ScratchAttachBridge:
 
         threading.Thread(target=worker, name="scratchchrome-cloud-reannounce", daemon=True).start()
 
-    def _handle_var_update(self, name: str, value: str) -> None:
+    def _is_coalescible_cmd(self, cmd: str) -> bool:
+        return cmd.startswith(("NAV:", "CLICK:", "SCROLL:", "SCROLLTO:", "BACK", "FWD", "RELOAD"))
+
+    def _enqueue_cmd(self, user: str, cmd: str) -> None:
+        u = str(user or "").strip()
+        coalescible = self._is_coalescible_cmd(cmd)
+        with self._cmd_cond:
+            # Cancel ONLY an in-flight frame belonging to the SAME user — never cancel another user!
+            if u and coalescible and self._current_tx_user == u:
+                self._tx_cancel.set()
+            # Replace any queued stale command for the SAME user in place to preserve FIFO order across users
+            if u and coalescible:
+                for idx, (qu, qcmd) in enumerate(self._cmd_queue):
+                    if qu == u and self._is_coalescible_cmd(qcmd):
+                        self._cmd_queue[idx] = (u, cmd)
+                        self._cmd_cond.notify()
+                        return
+            self._cmd_queue.append((u, cmd))
+            self._cmd_cond.notify()
+
+    def _cmd_queue_worker(self) -> None:
+        while not self._stop_event.is_set():
+            with self._cmd_cond:
+                while not self._cmd_queue and not self._stop_event.is_set():
+                    self._cmd_cond.wait(timeout=0.5)
+                if self._stop_event.is_set():
+                    return
+                user, cmd = self._cmd_queue.popleft()
+                prev_user = self._last_served_user
+                self._current_tx_user = user
+            try:
+                if prev_user and user and user != prev_user and self.inter_user_delay > 0:
+                    print(
+                        f"[FIFO] Inter-user spacing {self.inter_user_delay:.2f}s ({prev_user} -> {user})",
+                        flush=True,
+                    )
+                    if self._stop_event.wait(timeout=self.inter_user_delay):
+                        return
+                self._run_cmd_and_push(cmd)
+            finally:
+                with self._cmd_cond:
+                    if user:
+                        self._last_served_user = user
+                    self._current_tx_user = ""
+
+    def queue_len(self) -> int:
+        with self._cmd_cond:
+            return len(self._cmd_queue)
+
+    def _handle_var_update(self, name: str, value: str, user: str = "") -> None:
         clean = normalize_var_name(name)
         sval = str(value).strip()
+        u = str(user or "").strip()
         with self._rx_lock:
             if clean == "_CLOUD_RECONNECTED":
                 # Do not block scratchattach's event-reader thread or spawn an
@@ -2231,20 +2319,19 @@ class ScratchAttachBridge:
                 except ValueError:
                     print(f"[scratchattach] ACK ignored (non-numeric): {sval[:80]!r}", flush=True)
             elif clean == "REQ":
+                self._pending_req_user = u
                 self.reasm.push_req(sval)
             elif clean == "REQ_SEQ":
                 cmd, needs_ack, seq_int = self.reasm.push_req_seq(sval)
+                eff_user = u or self._pending_req_user
                 if needs_ack and seq_int > 0:
                     try:
                         self.transport.set_var("ACK", str(seq_int))
                     except Exception as exc:
                         print(f"[scratchattach] ACK send error ({exc})", flush=True)
                 if cmd:
-                    print(f"[scratchattach] RX complete ({clean}={sval}): {cmd[:80]}", flush=True)
-                    # Cancel any stale in-flight burst loop so new user navigation executes immediately
-                    if cmd.startswith(("NAV:", "CLICK:", "BACK", "FWD", "RELOAD", "BM_")) or cmd == "HELLO":
-                        self._tx_cancel.set()
-                    threading.Thread(target=self._run_cmd_and_push, args=(cmd,), daemon=True).start()
+                    print(f"[scratchattach] RX complete ({clean}={sval}, user={eff_user or '-'}): {cmd[:80]}", flush=True)
+                    self._enqueue_cmd(eff_user, cmd)
 
     def _send_envelope(self, kind: int, env_digits: str, label: str = "") -> dict[str, Any]:
         chunks = [env_digits[i : i + BURST_PAYLOAD_DIGITS] for i in range(0, len(env_digits), BURST_PAYLOAD_DIGITS)]
@@ -2296,7 +2383,7 @@ class ScratchAttachBridge:
                             self.transport.set_vars_batch(data_batch, force=(attempt > 0))
                         except TypeError:
                             self.transport.set_vars_batch(data_batch)
-                        time.sleep(0.12)
+                        time.sleep(0.06)
                         self.transport.set_var("SEQ", str(seq))
                     elif hasattr(self.transport, "set_vars_batch"):
                         try:
@@ -2531,13 +2618,14 @@ class ScratchAttachBridge:
             raise RuntimeError("push_current_view requires ChromiumPool (dl/fb mode)")
         mode = mode_override or self.render_mode
         is_official = bool(getattr(self.transport, "is_official_scratch", False))
-        # Official Scratch is ~1.0s/burst -> cap at 22k digits (~16 bursts) for fast, reliable loads;
-        # TurboWarp is ~0.08s/burst -> 48k digits (~36 bursts) for full ultra-HD!
-        max_d = 22000 if is_official else 48000
+        # Official Scratch uses fast_mode (2px-3px patch step) capped at 13.5k digits (~10-11 bursts)
+        # for snappy loads and zero backdrop/warp stalls; TurboWarp uses full 48k ultra-HD!
+        max_d = 13500 if is_official else 48000
         kind, env_digits, stats = self.pool.build_burst_payload(
             mode=mode,
             max_digits=max_d,
             raster_step=self.raster_step,
+            fast_mode=is_official,
         )
         sent = self._send_envelope(kind, env_digits, label=f"{stats['kind']} ({stats['colors']} colors)")
         stats.update(sent)
@@ -2625,6 +2713,13 @@ def main() -> int:
             "firebase_enabled": shared_bookmarks.is_firebase_enabled(),
             "last_cmd": last_cmd,
             "frames_sent": frames_sent,
+            "queue_len": (
+                (pb.queue_len() if pb is not None else 0)
+                + (tb.queue_len() if tb is not None else 0)
+            ),
+            "active_user": (
+                getattr(pb, "_current_tx_user", "") if pb is not None else ""
+            ),
         }
 
     shared_pool_lock = threading.Lock()

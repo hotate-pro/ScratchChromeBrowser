@@ -1240,7 +1240,10 @@ def build_browser_ui(sp: TargetBuilder) -> None:
         ], [
             sp.set_var("VP_BOT", -180),
         ]),
-        sp.pen_clear(),
+        # Skip pen_clear() in cloud modes so the Stage backdrop never flashes through during scroll/redraw
+        sp.if_(sp.lnot(sp.lor(sp.eq(sp.var("RENDER_MODE"), "dl_cloud"), sp.eq(sp.var("RENDER_MODE"), "fb_cloud"))), [
+            sp.pen_clear(),
+        ]),
         sp.if_else(sp.eq(sp.var("RENDER_MODE"), "fb_cloud"), [
             sp.call_proc("gfx_draw_cloud_frame", [sp.var("CLD_FRAME_BUF")]),
         ], [

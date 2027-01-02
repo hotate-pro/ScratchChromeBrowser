@@ -2106,6 +2106,7 @@ class ChromiumPool:
         mode: str = "dl",
         max_digits: int = 52000,
         raster_step: int = 2,
+        fast_mode: bool = False,
     ) -> tuple[int, str, dict[str, Any]]:
         """
         Build a compact Mode 2 (`☁ PING = 2`) envelope for `scratchattach` 256-digit bursts.
@@ -2256,7 +2257,14 @@ class ChromiumPool:
             px, py, pw, ph = clamp3(p["x"], VP_W - 1), clamp3(p["y"], h - 1), clamp3(p["w"], VP_W), clamp3(p["h"], h)
             area = pw * ph
             ptag = p.get("tag", "")
-            if area <= 3600 or (ptag in ("bgimg", "bgicon", "svg") and area <= 5200):
+            if fast_mode:
+                if area <= 3600 or (ptag in ("bgimg", "bgicon", "svg") and area <= 5200):
+                    p_steps, p_colors = (2, 3), 20
+                elif area <= 12000:
+                    p_steps, p_colors = (2, 3, 4), 24
+                else:
+                    p_steps, p_colors = (3, 4, 5), 24
+            elif area <= 3600 or (ptag in ("bgimg", "bgicon", "svg") and area <= 5200):
                 p_steps, p_colors = (1, 2), 28
             elif area <= 12000:
                 p_steps, p_colors = (1, 2, 3), 32
