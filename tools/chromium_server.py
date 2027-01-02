@@ -483,6 +483,8 @@ class CommandReassembler:
         self.chars = chars
         self.last_req = ""
         self.last_req_seq = -1
+        self.last_handled_req = ""
+        self.last_req_ts = 0.0
         self.active_sid = -1
         self.parts: dict[int, str] = {}
         self.expected_total = 0
@@ -499,9 +501,16 @@ class CommandReassembler:
             rseq = int(float(str(raw_seq).strip()))
         except ValueError:
             return None, False, -1
-        if rseq <= 0 or rseq == self.last_req_seq:
+        now = time.monotonic()
+        if rseq <= 0:
+            return None, False, rseq
+        # Only deduplicate exact same (REQ_SEQ, REQ) arriving within 3s (WS + HTTP /logs dual delivery)
+        # Never drop a fresh user command after Green Flag restart even if REQ_SEQ matches!
+        if rseq == self.last_req_seq and self.last_req == self.last_handled_req and (now - self.last_req_ts) < 3.0:
             return None, False, rseq
         self.last_req_seq = rseq
+        self.last_handled_req = self.last_req
+        self.last_req_ts = now
         chunk = decode_char_map_digits(self.last_req, self.chars)
 
         # New multi-part framing: seq_id * 100 + part * 10 + total_parts (total in 1..9, part in 1..total)

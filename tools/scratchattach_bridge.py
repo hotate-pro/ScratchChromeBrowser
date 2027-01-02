@@ -2044,6 +2044,7 @@ class ScratchAttachBridge:
         self.frames_sent = 0
         self._ack_val = -1
         self._ack_event = threading.Event()
+        self._tx_cancel = threading.Event()
         self._cmd_lock = threading.Lock()
         self._send_lock = threading.Lock()
         self._rx_lock = threading.Lock()
@@ -2240,6 +2241,9 @@ class ScratchAttachBridge:
                         print(f"[scratchattach] ACK send error ({exc})", flush=True)
                 if cmd:
                     print(f"[scratchattach] RX complete ({clean}={sval}): {cmd[:80]}", flush=True)
+                    # Cancel any stale in-flight burst loop so new user navigation executes immediately
+                    if cmd.startswith(("NAV:", "CLICK:", "BACK", "FWD", "RELOAD", "BM_")) or cmd == "HELLO":
+                        self._tx_cancel.set()
                     threading.Thread(target=self._run_cmd_and_push, args=(cmd,), daemon=True).start()
 
     def _send_envelope(self, kind: int, env_digits: str, label: str = "") -> dict[str, Any]:
@@ -2250,49 +2254,88 @@ class ScratchAttachBridge:
             chunks = chunks[:99]
         total_bursts = len(chunks)
 
+        is_official = bool(getattr(self.transport, "is_official_scratch", False))
+        consecutive_timeouts = 0
+        aborted = False
+
         with self._send_lock:
+            self._tx_cancel.clear()
             self.frame_id = (self.frame_id % 899) + 1
             for bidx, burst_payload in enumerate(chunks, 1):
+                if self._tx_cancel.is_set() or self._stop_event.is_set():
+                    aborted = True
+                    print(f"[scratchattach] Aborting frame #{self.frame_id} at burst {bidx}/{total_bursts} (superseded by new command).", flush=True)
+                    break
                 seq = self.frame_id * 100000 + kind * 10000 + bidx * 100 + total_bursts
-                batch: dict[str, str] = {}
+                data_batch: dict[str, str] = {}
                 for ci, ch_name in enumerate(DATA_CHANNELS):
                     start = ci * CHUNK_PAYLOAD_DIGITS
                     part = burst_payload[start : start + CHUNK_PAYLOAD_DIGITS]
-                    batch[ch_name] = "1" + part
-                batch["SEQ"] = str(seq)
+                    data_batch[ch_name] = "1" + part
+                full_batch = dict(data_batch)
+                full_batch["SEQ"] = str(seq)
 
-                max_attempts = 3 if bidx < total_bursts else 1
+                max_attempts = 2 if bidx < total_bursts else 1
+                got_ack = (bidx >= total_bursts)
                 for attempt in range(max_attempts):
+                    if self._tx_cancel.is_set() or self._stop_event.is_set():
+                        aborted = True
+                        break
                     self._ack_event.clear()
                     if bidx == 1 and attempt == 0:
                         cloud_type = type(getattr(self.transport, "cloud", self.transport)).__name__
                         print(
                             f"[scratchattach] TX first burst seq={seq} transport={cloud_type} "
-                            f"fields={','.join(batch.keys())}",
+                            f"fields={','.join(full_batch.keys())}",
                             flush=True,
                         )
-                    if hasattr(self.transport, "set_vars_batch"):
+                    if is_official and hasattr(self.transport, "set_vars_batch"):
+                        # Send 5 data channels strictly BEFORE SEQ on Official Scratch so Scratch
+                        # never triggers cloud_apply_burst before PAL..C5 finish arriving!
                         try:
-                            self.transport.set_vars_batch(batch, force=(attempt > 0))
+                            self.transport.set_vars_batch(data_batch, force=(attempt > 0))
                         except TypeError:
-                            self.transport.set_vars_batch(batch)
+                            self.transport.set_vars_batch(data_batch)
+                        time.sleep(0.12)
+                        self.transport.set_var("SEQ", str(seq))
+                    elif hasattr(self.transport, "set_vars_batch"):
+                        try:
+                            self.transport.set_vars_batch(full_batch, force=(attempt > 0))
+                        except TypeError:
+                            self.transport.set_vars_batch(full_batch)
                     else:
-                        for k, v in batch.items():
+                        for k, v in full_batch.items():
                             self.transport.set_var(k, v)
                     if bidx >= total_bursts:
                         break
                     deadline = time.monotonic() + self.ack_timeout
                     while self._ack_val != seq and time.monotonic() < deadline:
-                        self._ack_event.wait(timeout=min(0.02, max(0.0, deadline - time.monotonic())))
+                        if self._tx_cancel.is_set() or self._stop_event.is_set():
+                            aborted = True
+                            break
+                        self._ack_event.wait(timeout=min(0.04, max(0.0, deadline - time.monotonic())))
                         self._ack_event.clear()
+                    if aborted:
+                        break
                     if self._ack_val == seq:
+                        got_ack = True
+                        consecutive_timeouts = 0
                         break
                     if attempt + 1 < max_attempts:
                         print(f"[scratchattach] ACK timeout on burst {bidx}/{total_bursts} (seq={seq}), retrying...", flush=True)
+                if aborted:
+                    break
+                if not got_ack:
+                    consecutive_timeouts += 1
+                    if consecutive_timeouts >= 3:
+                        aborted = True
+                        print(f"[scratchattach] Aborting frame #{self.frame_id} after 3 consecutive ACK timeouts (client disconnected/stale).", flush=True)
+                        break
 
         self.frames_sent += 1
-        stats = {"kind": kind, "digits": len(env_digits), "bursts": total_bursts, "label": label}
-        print(f"[scratchattach] Sent frame #{self.frame_id} (kind={kind}, {len(env_digits):,} digits, {total_bursts} bursts) {label}", flush=True)
+        stats = {"kind": kind, "digits": len(env_digits), "bursts": total_bursts, "label": label, "aborted": aborted}
+        if not aborted:
+            print(f"[scratchattach] Sent frame #{self.frame_id} (kind={kind}, {len(env_digits):,} digits, {total_bursts} bursts) {label}", flush=True)
         return stats
 
     def build_dom_envelope(self, url: str, title: str, compact_html: str) -> tuple[int, str]:
@@ -2404,6 +2447,10 @@ class ScratchAttachBridge:
         return stats
 
     def _run_cmd_and_push(self, cmd: str) -> None:
+        # On datacenter hosts where Official Scratch drops writes (write_verified=False),
+        # do not waste RAM or race with a residential Windows bridge.
+        if getattr(self.transport, "is_official_scratch", False) and not getattr(self.transport, "write_verified", True):
+            return
         with self._cmd_lock:
             try:
                 self.last_cmd = cmd[:80]
@@ -2483,8 +2530,13 @@ class ScratchAttachBridge:
         if self.pool is None:
             raise RuntimeError("push_current_view requires ChromiumPool (dl/fb mode)")
         mode = mode_override or self.render_mode
+        is_official = bool(getattr(self.transport, "is_official_scratch", False))
+        # Official Scratch is ~1.0s/burst -> cap at 22k digits (~16 bursts) for fast, reliable loads;
+        # TurboWarp is ~0.08s/burst -> 48k digits (~36 bursts) for full ultra-HD!
+        max_d = 22000 if is_official else 48000
         kind, env_digits, stats = self.pool.build_burst_payload(
             mode=mode,
+            max_digits=max_d,
             raster_step=self.raster_step,
         )
         sent = self._send_envelope(kind, env_digits, label=f"{stats['kind']} ({stats['colors']} colors)")
@@ -2663,7 +2715,7 @@ def main() -> int:
                     tw_ad,
                     render_mode=args.render_mode,
                     raster_step=args.raster_step,
-                    ack_timeout=0.65,
+                    ack_timeout=1.1,
                     max_dom_chars=args.max_dom_chars,
                     reconnect_fn=lambda: connect_scratchattach_cloud("turbowarp", args.project_id, var_delay=0.0),
                     shared_pool_getter=_get_shared_browser_pool,
@@ -2691,7 +2743,7 @@ def main() -> int:
     def _primary_supervisor() -> None:
         backoff = (5.0, 15.0, 30.0, 60.0)
         attempt = 0
-        ack_t = 0.85 if args.platform == "scratch" else 0.65
+        ack_t = 2.5 if args.platform == "scratch" else 1.1
         while not stop_main.is_set():
             try:
                 ad = connect_scratchattach_cloud(args.platform, args.project_id, var_delay=args.var_delay)

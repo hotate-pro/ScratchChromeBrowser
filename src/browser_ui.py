@@ -637,7 +637,7 @@ def build_browser_ui(sp: TargetBuilder) -> None:
         sp.set_var("CLD_KIND", sp.mod(sp.floor(sp.div(sp.var("CLD_LAST"), 10000)), 10)),
         sp.set_var("CLD_BIDX", sp.mod(sp.floor(sp.div(sp.var("CLD_LAST"), 100)), 100)),
         sp.set_var("CLD_BTOT", sp.mod(sp.var("CLD_LAST"), 100)),
-        sp.if_(sp.eq(sp.var("CLD_BIDX"), 1), [
+        sp.if_(sp.land(sp.eq(sp.var("CLD_BIDX"), 1), sp.lnot(sp.eq(sp.var("CLD_FID"), sp.var("CLD_EXPECT_FID")))), [
             sp.set_var("CLD_ACC", ""),
             sp.set_var("CLD_EXPECT_FID", sp.var("CLD_FID")),
             sp.set_var("CLD_EXPECT_IDX", 1),
@@ -657,6 +657,7 @@ def build_browser_ui(sp: TargetBuilder) -> None:
             ]),
             sp.if_(sp.eq(sp.var("CLD_BIDX"), sp.var("CLD_BTOT")), [
                 sp.set_var("CLD_LOADING", 0),
+                sp.set_var("CLD_EXPECT_FID", -1),
                 # Envelope: PAL_LEN(5) + PAL_STR + META_LEN(5) + META_STR + BODY_STR
                 sp.call_proc("cloud_slice", [sp.var("CLD_ACC"), 1, 5]),
                 sp.set_var("CLD_PAL_L", sp.add(sp.var("CLD_SUB"), 0)),
@@ -1181,7 +1182,7 @@ def build_browser_ui(sp: TargetBuilder) -> None:
         sp.set_var("DT_CLIP", 0),
         # 3px progress track along bottom of toolbar (y=137..134)
         sp.call_proc("gfx_rect", [-240, 137, 480, 3, "#dbeafe"]),
-        sp.if_else(sp.gt(sp.var("CLD_BTOT"), 0), [
+        sp.if_else(sp.land(sp.gt(sp.var("CLD_BTOT"), 0), sp.eq(sp.var("CLD_FID"), sp.var("CLD_EXPECT_FID"))), [
             # Determinate progress bar based on burst index / total
             sp.set_var("UI_TX", sp.round(sp.mul(480, sp.div(sp.var("CLD_BIDX"), sp.var("CLD_BTOT"))))),
             sp.if_(sp.lt(sp.var("UI_TX"), 24), [sp.set_var("UI_TX", 24)]),
@@ -1194,7 +1195,7 @@ def build_browser_ui(sp: TargetBuilder) -> None:
         # Compact live status pill on right side of bookmarks bar (x=140..236, y=134..119)
         sp.call_proc("gfx_round_rect", [140, 134, 96, 15, 4, "#e8f0fe"]),
         sp.set_var("BM_LBL", sp.letter_of(sp.add(sp.mod(sp.var("CLD_LOAD_ANIM"), 4), 1), "◐◓◑◒")),
-        sp.if_else(sp.gt(sp.var("CLD_BTOT"), 0), [
+        sp.if_else(sp.land(sp.gt(sp.var("CLD_BTOT"), 0), sp.eq(sp.var("CLD_FID"), sp.var("CLD_EXPECT_FID"))), [
             sp.call_proc("gfx_draw_text", [
                 sp.join_all(sp.var("BM_LBL"), " ", sp.var("CLD_LOAD_MSG"), " ", sp.var("CLD_BIDX"), "/", sp.var("CLD_BTOT")),
                 144, 131, 90, "#0b57d0", 8, 1,
@@ -1850,7 +1851,7 @@ def build_browser_ui(sp: TargetBuilder) -> None:
         sp.set_var("WAS_DOWN", 0),
         sp.set_var("RENDER_MODE", "dom"),
         sp.set_var("CLD_LAST", 0),
-        sp.set_var("CLD_REQ_SEQ", 0),
+        sp.set_var("CLD_REQ_SEQ", sp.rand(100, 7900)),
         sp.set_var("CLD_TX_TIME", 0),
         sp.set_var("CLD_HELLO_T", sp.timer()),
         sp.set_var("CLD_HELLO_N", 0),

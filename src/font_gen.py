@@ -20,12 +20,12 @@ from typing import Iterable
 from PIL import Image, ImageDraw, ImageFont
 
 FONT_CANDIDATES = [
+    r"C:\Windows\Fonts\BIZ-UDGothicB.ttc",
+    r"C:\Windows\Fonts\meiryob.ttc",
+    r"C:\Windows\Fonts\YuGothB.ttc",
     r"C:\Windows\Fonts\BIZ-UDGothicR.ttc",
     r"C:\Windows\Fonts\YuGothM.ttc",
     r"C:\Windows\Fonts\meiryo.ttc",
-    r"C:\Windows\Fonts\BIZ-UDGothicB.ttc",
-    r"C:\Windows\Fonts\YuGothB.ttc",
-    r"C:\Windows\Fonts\meiryob.ttc",
     r"C:\Windows\Fonts\msgothic.ttc",
     str(pathlib.Path(__file__).resolve().parent.parent / "fonts" / "NotoSansJP-Regular.otf"),
 ]
@@ -169,20 +169,29 @@ def render_glyph_png(ch: str, font: ImageFont.FreeTypeFont | ImageFont.ImageFont
         mask = icon_mask.resize((size, size), Image.Resampling.LANCZOS) if size != 24 else icon_mask
     else:
         mask = Image.new("L", (size, size), 0)
-        dm = ImageDraw.Draw(mask)
         try:
-            bbox = dm.textbbox((0, 0), ch, font=font)
-            tw = bbox[2] - bbox[0]
-            th = bbox[3] - bbox[1]
-            # Always center horizontally so Scratch rotationCenterX=size//2 aligns identically for ASCII & CJK!
-            tx = (size - tw) // 2 - bbox[0]
-            ty = (size - th) // 2 - bbox[1]
-            dm.text((tx, ty), ch, fill=255, font=font)
+            # Render onto a 48x48 scratch pad so tall/wide glyphs never clip, then center inside 36x36
+            pad = Image.new("L", (48, 48), 0)
+            pdraw = ImageDraw.Draw(pad)
+            pdraw.text((24, 24), ch, fill=255, font=font, anchor="mm")
+            bb = pad.getbbox()
+            if bb:
+                crop = pad.crop(bb)
+                cw, chh = crop.size
+                max_dim = 28
+                if cw > max_dim or chh > max_dim:
+                    sc = min(max_dim / cw, max_dim / chh)
+                    crop = crop.resize((max(1, int(round(cw * sc))), max(1, int(round(chh * sc)))), Image.Resampling.LANCZOS)
+                    cw, chh = crop.size
+                ox = (size - cw) // 2
+                oy = (size - chh) // 2
+                mask.paste(crop, (ox, oy))
         except Exception:
+            dm = ImageDraw.Draw(mask)
             dm.rectangle((5, 5, size - 6, size - 6), outline=255, width=2)
 
-    # Refined contrast-sharpening alpha curve: keeps every fine stroke distinct without blotting dense kanji
-    sharp_mask = mask.point(lambda a: 0 if a < 22 else min(255, int(((a / 255.0) ** 0.72) * 255)))
+    # Richer contrast alpha curve so thin WebGL strokes stay crisp even at 44% scale (sz=8)
+    sharp_mask = mask.point(lambda a: 0 if a < 16 else min(255, int(round(((a - 16) / 239.0) ** 0.56 * 255))))
 
     # Pure red RGB with alpha mask so Scratch color/brightness/ghost effects tint cleanly
     rgba = Image.new("RGBA", (size, size), (255, 0, 0, 0))
@@ -382,7 +391,7 @@ def generate_all_assets(chars: Iterable[str]) -> tuple[list[tuple[str, bytes, in
     Glyphs are rendered at 36x36 Retina (bitmapResolution=2 -> 18x18 Scratch units)
     using crisp Regular/Medium fonts for razor-sharp 1-char-at-a-time readability.
     """
-    fonts = load_multilang_fonts(30)
+    fonts = load_multilang_fonts(26)
     font = fonts["jp"]
     glyphs: list[tuple[str, bytes, int, int, int]] = []
     seen: set[str] = set()
