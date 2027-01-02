@@ -17,7 +17,7 @@ import math
 import pathlib
 from typing import Iterable
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 FONT_CANDIDATES = [
     r"C:\Windows\Fonts\BIZ-UDGothicB.ttc",
@@ -31,9 +31,9 @@ FONT_CANDIDATES = [
 ]
 
 
-# Glyph costumes: 72x72 px at bitmapResolution=4 -> still 18x18 Scratch units (same stamp scale, 2x sharper)
-GLYPH_PX = 72
-GLYPH_RES = 4
+# Nyquist-safe 24x24 HD bold glyphs at bitmapResolution=2 -> 12x12 Scratch units (50%-75% downscale at DT_SZ=6..9, zero dropped strokes)
+GLYPH_PX = 24
+GLYPH_RES = 2
 
 
 def load_japanese_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
@@ -175,9 +175,8 @@ def render_glyph_png(ch: str, font: ImageFont.FreeTypeFont | ImageFont.ImageFont
     else:
         mask = Image.new("L", (size, size), 0)
         try:
-            # Render onto a 48x48 scratch pad so tall/wide glyphs never clip, then center inside 36x36
-            ks = size / 36.0
-            pad_n = int(round(48 * ks))
+            # Render onto a 36x36 pad so tall/wide glyphs never clip, then center inside 24x24
+            pad_n = 36
             pad = Image.new("L", (pad_n, pad_n), 0)
             pdraw = ImageDraw.Draw(pad)
             pdraw.text((pad_n // 2, pad_n // 2), ch, fill=255, font=font, anchor="mm")
@@ -185,7 +184,7 @@ def render_glyph_png(ch: str, font: ImageFont.FreeTypeFont | ImageFont.ImageFont
             if bb:
                 crop = pad.crop(bb)
                 cw, chh = crop.size
-                max_dim = int(round(29 * ks))
+                max_dim = 22
                 if cw > max_dim or chh > max_dim:
                     sc = min(max_dim / cw, max_dim / chh)
                     crop = crop.resize((max(1, int(round(cw * sc))), max(1, int(round(chh * sc)))), Image.Resampling.LANCZOS)
@@ -197,8 +196,10 @@ def render_glyph_png(ch: str, font: ImageFont.FreeTypeFont | ImageFont.ImageFont
             dm = ImageDraw.Draw(mask)
             dm.rectangle((5, 5, size - 6, size - 6), outline=255, width=2)
 
-    # Richer contrast alpha curve so thin WebGL strokes stay crisp even at 44% scale (sz=8)
-    sharp_mask = mask.point(lambda a: 0 if a < 16 else min(255, int(round(((a - 16) / 239.0) ** 0.56 * 255))))
+    # Light 3x3 dilation blend preserves sub-pixel sharpness while ensuring thin strokes stay crisp under WebGL downscaling
+    dilated = mask.filter(ImageFilter.MaxFilter(3))
+    mask = Image.blend(mask, dilated, 0.28)
+    sharp_mask = mask.point(lambda a: 0 if a < 14 else min(255, int(round(((a - 14) / 241.0) ** 0.48 * 255))))
 
     # Pure red RGB with alpha mask so Scratch color/brightness/ghost effects tint cleanly
     rgba = Image.new("RGBA", (size, size), (255, 0, 0, 0))
@@ -398,7 +399,7 @@ def generate_all_assets(chars: Iterable[str]) -> tuple[list[tuple[str, bytes, in
     Glyphs are rendered at 36x36 Retina (bitmapResolution=2 -> 18x18 Scratch units)
     using crisp Regular/Medium fonts for razor-sharp 1-char-at-a-time readability.
     """
-    fonts = load_multilang_fonts(GLYPH_PX * 26 // 36)
+    fonts = load_multilang_fonts(21)
     font = fonts["jp"]
     glyphs: list[tuple[str, bytes, int, int, int]] = []
     seen: set[str] = set()

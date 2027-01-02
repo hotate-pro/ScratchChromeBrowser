@@ -569,7 +569,16 @@ def build_gfx_engine(sp: TargetBuilder) -> None:
         sp.set_var("GFX_TEXT_W", sp.var("MT_MAX_X")),
     ])
 
-    # gfx_draw_text - pixel-snapped crisp stamp rendering
+    # gfx_draw_text - crisp Nyquist-safe 24px (@ res=2 -> 12u) half-grid snapped stamps with anti-fade double-stamp
+    def _half_px(expr):
+        return sp.div(sp.round(sp.mul(expr, 2)), 2)
+
+    def _crisp_stamps():
+        return [
+            sp.pen_stamp(),
+            sp.if_(sp.lt(sp.var("DT_SZ"), 10), [sp.pen_stamp()]),
+        ]
+
     sp.fill_proc("gfx_draw_text", [
         sp.set_var("DT_STR", sp.arg("txt")),
         sp.set_var("DT_LEN", sp.length(sp.var("DT_STR"))),
@@ -626,23 +635,23 @@ def build_gfx_engine(sp: TargetBuilder) -> None:
                     sp.if_else(sp.eq(sp.var("DT_CLIP"), 1), [
                         sp.if_(sp.land(sp.lt(sp.var("DT_Y"), sp.add(sp.var("VP_TOP"), 2)), sp.gt(sp.sub(sp.var("DT_Y"), sp.var("DT_SZ")), sp.sub(sp.var("VP_BOT"), 2))), [
                             sp.goto_xy(
-                                sp.round(sp.add(sp.var("DT_X"), sp.div(sp.var("GFX_CW"), 2))),
-                                sp.round(sp.sub(sp.var("DT_Y"), sp.div(sp.var("DT_SZ"), 2))),
+                                _half_px(sp.add(sp.var("DT_X"), sp.div(sp.var("GFX_CW"), 2))),
+                                _half_px(sp.sub(sp.var("DT_Y"), sp.div(sp.var("DT_SZ"), 2))),
                             ),
                             sp.switch_costume("g_unknown"),
                             sp.switch_costume(sp.join("g_", sp.var("DT_CH"))),
-                            sp.set_size(sp.mul(sp.div(sp.var("DT_SZ"), 18), 100)),
-                            sp.pen_stamp(),
+                            sp.set_size(sp.mul(sp.div(sp.var("DT_SZ"), 12), 100)),
+                            *_crisp_stamps(),
                         ]),
                     ], [
                         sp.goto_xy(
-                            sp.round(sp.add(sp.var("DT_X"), sp.div(sp.var("GFX_CW"), 2))),
-                            sp.round(sp.sub(sp.var("DT_Y"), sp.div(sp.var("DT_SZ"), 2))),
+                            _half_px(sp.add(sp.var("DT_X"), sp.div(sp.var("GFX_CW"), 2))),
+                            _half_px(sp.sub(sp.var("DT_Y"), sp.div(sp.var("DT_SZ"), 2))),
                         ),
                         sp.switch_costume("g_unknown"),
                         sp.switch_costume(sp.join("g_", sp.var("DT_CH"))),
-                        sp.set_size(sp.mul(sp.div(sp.var("DT_SZ"), 18), 100)),
-                        sp.pen_stamp(),
+                        sp.set_size(sp.mul(sp.div(sp.var("DT_SZ"), 12), 100)),
+                        *_crisp_stamps(),
                     ]),
                 ]),
                 sp.change_var("DT_X", sp.var("GFX_CW")),
