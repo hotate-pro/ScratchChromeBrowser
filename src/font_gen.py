@@ -31,6 +31,11 @@ FONT_CANDIDATES = [
 ]
 
 
+# Glyph costumes: 72x72 px at bitmapResolution=4 -> still 18x18 Scratch units (same stamp scale, 2x sharper)
+GLYPH_PX = 72
+GLYPH_RES = 4
+
+
 def load_japanese_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     for p in FONT_CANDIDATES:
         path = pathlib.Path(p)
@@ -171,14 +176,16 @@ def render_glyph_png(ch: str, font: ImageFont.FreeTypeFont | ImageFont.ImageFont
         mask = Image.new("L", (size, size), 0)
         try:
             # Render onto a 48x48 scratch pad so tall/wide glyphs never clip, then center inside 36x36
-            pad = Image.new("L", (48, 48), 0)
+            ks = size / 36.0
+            pad_n = int(round(48 * ks))
+            pad = Image.new("L", (pad_n, pad_n), 0)
             pdraw = ImageDraw.Draw(pad)
-            pdraw.text((24, 24), ch, fill=255, font=font, anchor="mm")
+            pdraw.text((pad_n // 2, pad_n // 2), ch, fill=255, font=font, anchor="mm")
             bb = pad.getbbox()
             if bb:
                 crop = pad.crop(bb)
                 cw, chh = crop.size
-                max_dim = 28
+                max_dim = int(round(29 * ks))
                 if cw > max_dim or chh > max_dim:
                     sc = min(max_dim / cw, max_dim / chh)
                     crop = crop.resize((max(1, int(round(cw * sc))), max(1, int(round(chh * sc)))), Image.Resampling.LANCZOS)
@@ -391,7 +398,7 @@ def generate_all_assets(chars: Iterable[str]) -> tuple[list[tuple[str, bytes, in
     Glyphs are rendered at 36x36 Retina (bitmapResolution=2 -> 18x18 Scratch units)
     using crisp Regular/Medium fonts for razor-sharp 1-char-at-a-time readability.
     """
-    fonts = load_multilang_fonts(26)
+    fonts = load_multilang_fonts(GLYPH_PX * 26 // 36)
     font = fonts["jp"]
     glyphs: list[tuple[str, bytes, int, int, int]] = []
     seen: set[str] = set()
@@ -400,9 +407,9 @@ def generate_all_assets(chars: Iterable[str]) -> tuple[list[tuple[str, bytes, in
             continue
         seen.add(ch)
         chosen_font = _pick_font_for_char(ch, fonts, font)
-        data = render_glyph_png(ch, chosen_font, size=36)
-        glyphs.append((f"g_{ch}", data, 18, 18, 2))
-    glyphs.append(("g_unknown", render_glyph_png("□", font, size=36), 18, 18, 2))
+        data = render_glyph_png(ch, chosen_font, size=GLYPH_PX)
+        glyphs.append((f"g_{ch}", data, GLYPH_PX // 2, GLYPH_PX // 2, GLYPH_RES))
+    glyphs.append(("g_unknown", render_glyph_png("□", font, size=GLYPH_PX), GLYPH_PX // 2, GLYPH_PX // 2, GLYPH_RES))
 
     images: list[tuple[str, bytes, int, int, int]] = [
         ("px", make_pixel_png(), 1, 1, 1),
