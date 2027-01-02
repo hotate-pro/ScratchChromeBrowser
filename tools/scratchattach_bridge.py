@@ -143,11 +143,13 @@ class ScratchAttachCloudAdapter:
         var_delay: float = 0.0,
         project_id: str = "",
         is_official_scratch: bool = False,
+        write_verified: bool = True,
     ) -> None:
         self.cloud = cloud
         self.var_delay = var_delay
         self.project_id = str(project_id).strip()
         self.is_official_scratch = is_official_scratch
+        self.write_verified = write_verified
         self._callback: Callable[[str, str], None] | None = None
         self._events = None
         self._lock = threading.Lock()
@@ -445,7 +447,21 @@ def ensure_scratch_cloud_vars_registered(cloud: Any, project_id: str, verify_log
             cloud.connect()
         before_ts = _latest_ping_ts() if verify_logs else 0
 
-        # Step 1: Send `method: create` for all 10 cloud variables
+        if not verify_logs:
+            return True
+
+        # Step 1: Test simple PING 3 -> 2 write FIRST before sending create/rename packets
+        # (avoids unnecessary rate-limiting when cloud vars are already bound on scratch.mit.edu).
+        cloud.set_var("PING", "3")
+        time.sleep(0.15)
+        cloud.set_var("PING", "2")
+        time.sleep(1.5)
+        if _latest_ping_ts() > before_ts:
+            print(f"[scratchattach] Cloud vars verified active on scratch.mit.edu via simple set_var (project_id={pid}).", flush=True)
+            return True
+
+        # Step 2: Send `method: create` for all 10 cloud variables
+        print(f"[scratchattach] Simple PING write not yet seen on {pid}; sending WS create packets...", flush=True)
         for vname in SCRATCH_CLOUD_VARS:
             pkt = {
                 "method": "create",
@@ -457,19 +473,16 @@ def ensure_scratch_cloud_vars_registered(cloud: Any, project_id: str, verify_log
             cloud._send_packet(pkt)
             time.sleep(0.11)
 
-        if not verify_logs:
-            return True
-
         # Verify write with a PING 3 -> 2 toggle
         cloud.set_var("PING", "3")
         time.sleep(0.15)
         cloud.set_var("PING", "2")
-        time.sleep(1.2)
+        time.sleep(1.5)
         if _latest_ping_ts() > before_ts:
-            print(f"[scratchattach] Cloud vars verified active on scratch.mit.edu (project_id={pid}).", flush=True)
+            print(f"[scratchattach] Cloud vars verified active on scratch.mit.edu after create (project_id={pid}).", flush=True)
             return True
 
-        # Step 2: Rename trick (`☁ <VAR>` -> `☁ <VAR>_R` -> `☁ <VAR>`) to force re-binding
+        # Step 3: Rename trick (`☁ <VAR>` -> `☁ <VAR>_R` -> `☁ <VAR>`) to force re-binding
         print(f"[scratchattach] Cloud vars still quiet on {pid}; running WS rename re-bind...", flush=True)
         for vname in SCRATCH_CLOUD_VARS:
             old_n = "☁ " + vname
@@ -482,13 +495,44 @@ def ensure_scratch_cloud_vars_registered(cloud: Any, project_id: str, verify_log
         cloud.set_var("PING", "3")
         time.sleep(0.15)
         cloud.set_var("PING", "2")
-        time.sleep(1.2)
+        time.sleep(1.5)
         ok = _latest_ping_ts() > before_ts
         print(f"[scratchattach] Cloud var rename re-bind result for {pid}: ok={ok}", flush=True)
         return ok
     except Exception as exc:
         print(f"[scratchattach] Cloud var registration check warning: {exc}", flush=True)
         return False
+
+
+def verify_official_scratch_session(session: Any, expected_username: str = "") -> str:
+    """Verify the session cookie/login against Scratch before opening the cloud websocket."""
+    token_username = str(getattr(session, "username", "") or "").strip()
+    expected = str(expected_username or "").strip()
+    if not token_username:
+        raise RuntimeError("Scratch session token did not contain an account username.")
+    if expected and token_username.casefold() != expected.casefold():
+        raise RuntimeError("SCRATCH_USERNAME does not match the account encoded in SCRATCH_SESSION_ID.")
+
+    try:
+        verified = session.update()
+    except Exception as exc:
+        raise RuntimeError(f"Scratch session validation request failed: {type(exc).__name__}: {str(exc)[:160]}") from exc
+    if verified == "429":
+        raise RuntimeError("Scratch session validation was rate-limited (HTTP 429); refusing an unverified cloud login.")
+    if verified is not True:
+        raise RuntimeError("Scratch rejected or could not validate SCRATCH_SESSION_ID.")
+
+    actual_username = str(getattr(session, "username", "") or "").strip()
+    if not actual_username:
+        raise RuntimeError("Scratch session validation returned no account username.")
+    if expected and actual_username.casefold() != expected.casefold():
+        raise RuntimeError("Authenticated Scratch account does not match SCRATCH_USERNAME.")
+    if bool(getattr(session, "banned", False)):
+        raise RuntimeError("The authenticated Scratch account is banned and cannot be used for cloud writes.")
+    if bool(getattr(session, "new_scratcher", False)):
+        raise RuntimeError("The authenticated Scratch account is still a New Scratcher and cannot use cloud variables.")
+
+    return actual_username
 
 
 def connect_scratchattach_cloud(
@@ -514,33 +558,51 @@ def connect_scratchattach_cloud(
         username = os.environ.get("SCRATCH_USERNAME", "").strip()
         password = os.environ.get("SCRATCH_PASSWORD", "")
 
+        session = None
+        verified_username = ""
         if session_id:
             clean_sid = session_id.strip().strip('"')
             quoted_sid = f'"{clean_sid}"'
-            session = sa.login_by_id(quoted_sid, username=username or None)
-        elif username and password:
-            session = sa.login(username, password)
-        else:
-            print("\n=== Official Scratch (scratch.mit.edu) ログイン ===")
-            print("※ 認証情報はローカル接続のみに使用し、保存・表示されません。")
-            username = username or input("Scratch ユーザー名 (Scratcher必須): ").strip()
-            mode = input("認証方式 [1] パスワード  [2] scratchsessionsid Cookie (default=1): ").strip() or "1"
-            if mode == "2":
-                session_id = getpass.getpass("scratchsessionsid (入力非表示): ").strip()
-                clean_sid = session_id.strip().strip('"')
-                quoted_sid = f'"{clean_sid}"'
-                session = sa.login_by_id(quoted_sid, username=username or None)
-            else:
-                password = getpass.getpass("Scratch パスワード (入力非表示): ")
+            try:
+                cand_session = sa.login_by_id(quoted_sid, username=username or None)
+                verified_username = verify_official_scratch_session(cand_session, expected_username=username)
+                session = cand_session
+            except Exception as sess_exc:
+                if username and password:
+                    print(
+                        f"[scratchattach] SCRATCH_SESSION_ID verification failed ({sess_exc}); "
+                        "falling back to SCRATCH_USERNAME + SCRATCH_PASSWORD login...",
+                        flush=True,
+                    )
+                else:
+                    raise
+        if session is None:
+            if username and password:
                 session = sa.login(username, password)
+                verified_username = verify_official_scratch_session(session, expected_username=username)
+            else:
+                print("\n=== Official Scratch (scratch.mit.edu) ログイン ===")
+                print("※ 認証情報はローカル接続のみに使用し、保存・表示されません。")
+                username = username or input("Scratch ユーザー名 (Scratcher必須): ").strip()
+                mode = input("認証方式 [1] パスワード  [2] scratchsessionsid Cookie (default=1): ").strip() or "1"
+                if mode == "2":
+                    session_id = getpass.getpass("scratchsessionsid (入力非表示): ").strip()
+                    clean_sid = session_id.strip().strip('"')
+                    quoted_sid = f'"{clean_sid}"'
+                    session = sa.login_by_id(quoted_sid, username=username or None)
+                else:
+                    password = getpass.getpass("Scratch パスワード (入力非表示): ")
+                    session = sa.login(username, password)
+                verified_username = verify_official_scratch_session(session, expected_username=username)
 
+        print(
+            f"[scratchattach] Official Scratch session verified (account={verified_username}, "
+            f"Scratcher={not bool(getattr(session, 'new_scratcher', False))}, banned=False).",
+            flush=True,
+        )
         cloud = session.connect_cloud(pid)
         registration_verified = ensure_scratch_cloud_vars_registered(cloud, pid, verify_logs=True)
         if not registration_verified:
-            # HTTP /logs is an auxiliary verification path, not the WebSocket
-            # connection itself. It can lag or be unavailable while the Cloud
-            # WebSocket is still active; do not tear down a working transport
-            # solely because this secondary signal did not advance.
             if not getattr(cloud, "active_connection", False):
                 raise RuntimeError(
                     "Scratch cloud WebSocket disconnected during variable registration."
@@ -551,8 +613,18 @@ def connect_scratchattach_cloud(
                 flush=True,
             )
         delay = 0.20 if var_delay is None else var_delay
-        print(f"[scratchattach] Connected to Official scratch.mit.edu cloud (project_id={pid}, batch-cooldown={delay}s)", flush=True)
-        return ScratchAttachCloudAdapter(cloud, var_delay=delay, project_id=pid, is_official_scratch=True)
+        print(
+            f"[scratchattach] Connected to Official scratch.mit.edu cloud "
+            f"(project_id={pid}, batch-cooldown={delay}s, write_verified={registration_verified})",
+            flush=True,
+        )
+        return ScratchAttachCloudAdapter(
+            cloud,
+            var_delay=delay,
+            project_id=pid,
+            is_official_scratch=True,
+            write_verified=registration_verified,
+        )
 
     raise ValueError(f"Unknown platform: {platform!r}")
 
@@ -2429,6 +2501,7 @@ def main() -> int:
     status_lock = threading.Lock()
     status_state: dict[str, Any] = {
         "scratch_connected": False,
+        "scratch_write_verified": False,
         "scratch_error": "",
         "turbowarp_connected": False,
         "turbowarp_error": "",
@@ -2452,6 +2525,7 @@ def main() -> int:
                 last_cmd = tb.last_cmd
         with status_lock:
             sc_ok = bool(status_state["scratch_connected"])
+            sc_wv = bool(status_state["scratch_write_verified"])
             sc_err = str(status_state["scratch_error"])
             tw_ok = bool(status_state["turbowarp_connected"])
             tw_err = str(status_state["turbowarp_error"])
@@ -2469,6 +2543,7 @@ def main() -> int:
             "chromium_bin": pathlib.Path(cbin).name if cbin else "lite-python",
             "uptime_sec": int(time.monotonic() - started_at),
             "scratch_connected": sc_ok,
+            "scratch_write_verified": sc_wv,
             "scratch_error": sc_err,
             "turbowarp_connected": tw_ok,
             "turbowarp_error": tw_err,
@@ -2612,8 +2687,14 @@ def main() -> int:
                 primary_holder["bridge"] = br
                 with status_lock:
                     if args.platform == "scratch":
+                        wv = bool(getattr(ad, "write_verified", False))
                         status_state["scratch_connected"] = True
-                        status_state["scratch_error"] = ""
+                        status_state["scratch_write_verified"] = wv
+                        status_state["scratch_error"] = (
+                            ""
+                            if wv
+                            else "Cloud WS connected but clouddata.scratch.mit.edu did not record PING write (possible datacenter IP block or unlinked vars)"
+                        )
                     else:
                         status_state["turbowarp_connected"] = True
                         status_state["turbowarp_error"] = ""
